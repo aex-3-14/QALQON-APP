@@ -1,0 +1,47 @@
+# Gradle & Kotlin build caches and outputs
+.gradle/
+.kotlin/
+build/
+app/build/
+app/release/
+captures/
+
+# Gradle wrapper binary (omitted from public source tree)
+gradle/wrapper/gradle-wrapper.jar
+
+# IDE & OS files
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Local SDK, signing configs & secrets
+local.properties
+keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pepk
+*.pem
+*.key
+.env
+.env.*
+
+# Built binaries & logs
+*.apk
+*.aab
+*.apks
+*.log
+
+# Excluded MalwareBazaar dataset (must NOT be published in public GitHub repo per abuse.ch terms)
+malwarbazaar-dataset/
+app/src/main/assets/apk_hashes.jsonl.gz
+app/src/main/assets/apk_hashes.jsonl
+
+# Excluded private FUSION-3 AI model & feature artifacts
+app/src/main/assets/ai_model/
+*.ort
+*.onnx
+markov_tables.bin
+tests/fixtures/markov_source/
+tests/fixtures/fusion3_android_parity_test.json

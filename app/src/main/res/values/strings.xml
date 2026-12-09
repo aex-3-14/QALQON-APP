@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">QALQON</string>
+    <string name="guard_accessibility_description">QALQON uses Accessibility only to detect risky app installation screens and read the main domain from supported browser address bars to warn about phishing websites. It never reads webpage content, URL paths, messages, passwords, or typed text, and never sends screen data off your device. Optional; you can disable it anytime.</string>
+    <!-- App-localized scan progress (independent of Android system language). -->
+    <string name="scan_progress_uz">Tekshirildi: %1$d / %2$d</string>
+    <string name="scan_progress_uzc">Текширилди: %1$d / %2$d</string>
+    <string name="scan_progress_ru">Проверено: %1$d / %2$d</string>
+    <string name="scan_progress_en">Checked: %1$d / %2$d</string>
+</resources>

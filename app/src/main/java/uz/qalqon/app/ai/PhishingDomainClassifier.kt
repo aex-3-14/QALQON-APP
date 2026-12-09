@@ -1,0 +1,841 @@
+package uz.qalqon.app.ai
+
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
+import java.nio.LongBuffer
+import java.nio.channels.FileChannel
+import java.security.MessageDigest
+import java.util.LinkedHashMap
+import java.util.Locale
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+import kotlin.math.ln
+
+/**
+ * Complete offline **FUSION-3** (`fusion3_infra_residual_oof`) phishing domain classifier
+ * backed by ONNX Runtime (`model_int8.ort`) with swift on-demand load / RAM offload lifecycle:
+ *
+ * - Lightweight resident shell (~200 KB, always available even when offloaded):
+ *   metadata, thresholds, O(1) exact-host local blocklist, and 4,096-entry LRU prediction cache.
+ * - Heavy ML weights (0 MB when offloaded):
+ *   PSL rules, 4 Markov models (benign, phish, mainstream benign, mainstream phish),
+ *   suffix & token priors, brand/lure analyzer, infrastructure taxonomy, and the compiled FUSION-3 `.ort` session.
+ *
+ * Pure JVM and thread-safe.
+ */
+class PhishingDomainClassifier private constructor(
+    val bundleVersion: String,
+    val ortVersion: String,
+    private val modelFile: String,
+    private val expectedModelSha256: String,
+    private val expectedModelSizeBytes: Long?,
+    val thresholds: ThresholdConfig,
+    private val localBlocklist: Set<String>,
+    private val openMappedAsset: ((String) -> ByteBuffer)?,
+    private val openAsset: (String) -> InputStream
+) {
+    private class LoadedWeights(
+        val extractor: DomainFeatureExtractor,
+        val session: OrtSession
+    )
+
+    private val loadLock = Any()
+    private val sessionLock = ReentrantReadWriteLock()
+
+    @Volatile private var weights: LoadedWeights? = null
+    @Volatile var isModelVerified: Boolean = false
+        private set
+    @Volatile var lastLoadMs: Long = 0L
+        private set
+    @Volatile var loadCount: Int = 0
+        private set
+    @Volatile var offloadCount: Int = 0
+        private set
+    @Volatile var lastAccessMs: Long = nowMs()
+        private set
+
+    val isWeightsLoaded: Boolean get() = weights != null
+    val featureCount: Int = FEATURE_COUNT
+    val localBlocklistSize: Int get() = localBlocklist.size
+    val cacheSize: Int get() = synchronized(cacheLock) { cache.size }
+
+    internal data class LoadResult(
+        val loadedNow: Boolean,
+        val elapsedMs: Long,
+        val loadNumber: Int
+    )
+
+    private data class CachedScore(
+        val probability: Double,
+        val rawLogit: Double,
+        val isOfficialBrand: Boolean,
+        val matchedBrand: String?,
+        val signals: List<String>,
+        val hasStrongRandomToken: Boolean
+    )
+
+    // Unicode input can produce different structural features from the same DNS A-label.
+    private data class ScoreKey(val asciiHost: String, val unicodeInput: String?)
+
+    private fun scoreKey(norm: BrandAndLureAnalyzer.NormalizedDomain): ScoreKey =
+        ScoreKey(norm.asciiFqdn, norm.unicodeFqdn.takeIf { norm.hasNonAscii })
+
+    private val cacheLock = Any()
+    private val cache = object : LinkedHashMap<ScoreKey, CachedScore>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ScoreKey, CachedScore>?): Boolean =
+            size > MAX_CACHE_ENTRIES
+    }
+
+    /** Loads heavy ML weights and the FUSION-3 ORT session on demand. Returns elapsed ms (0 if already loaded). */
+    fun loadWeights(): Long = loadWeightsDetailed().let { if (it.loadedNow) it.elapsedMs else 0L }
+
+    internal fun loadWeightsDetailed(): LoadResult {
+        if (weights != null) {
+            lastAccessMs = nowMs()
+            return LoadResult(loadedNow = false, elapsedMs = 0L, loadNumber = loadCount)
+        }
+        synchronized(loadLock) {
+            if (weights != null) {
+                lastAccessMs = nowMs()
+                return LoadResult(loadedNow = false, elapsedMs = 0L, loadNumber = loadCount)
+            }
+            val startNs = System.nanoTime()
+            val reloadTrace = AiReloadProfilerHooks.beginReload(this)
+            val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+            reloadTrace?.markPsl()
+            val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
+            reloadTrace?.markBrands()
+            val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
+            val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
+            reloadTrace?.markBenignMarkov()
+            val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
+            reloadTrace?.markPhishMarkov()
+            val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
+            reloadTrace?.markMainstreamBenignMarkov()
+            val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
+            reloadTrace?.markMainstreamPhishMarkov()
+            val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
+            reloadTrace?.markSuffixPriors()
+            val tokenPriors = DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz"))
+            reloadTrace?.markTokenPriors()
+            val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
+
+            val extractor = DomainFeatureExtractor(
+                psl = psl,
+                benignMarkov = benignMarkov,
+                phishMarkov = phishMarkov,
+                mainstreamBenignMarkov = mainstreamBenignMarkov,
+                mainstreamPhishMarkov = mainstreamPhishMarkov,
+                suffixPriors = suffixPriors,
+                tokenPriors = tokenPriors,
+                brandAndLure = brands,
+                infraExtractor = infraExtractor
+            )
+            reloadTrace?.markExtractorInit()
+
+            val modelTrace = reloadTrace?.newModelReadTrace()
+            val modelBytes = openAsset(modelFile).use {
+                readVerifiedModelBytes(
+                    it,
+                    expectedModelSha256,
+                    expectedModelSizeBytes,
+                    MAX_MODEL_BYTES,
+                    modelTrace
+                )
+            }
+            reloadTrace?.markModelBytesRead()
+            val env = OrtEnvironment.getEnvironment()
+            val session = OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(2)
+                opts.setInterOpNumThreads(1)
+                env.createSession(modelBytes, opts)
+            }
+            reloadTrace?.markOrtSessionCreated()
+
+            try {
+                val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
+                check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
+                val (warmupProb, _) = runOrtInference(extractor, session, warmupNorm)
+                check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
+                    "Invalid warmup prediction: $warmupProb"
+                }
+            } catch (t: Throwable) {
+                runCatching { session.close() }
+                throw t
+            }
+            reloadTrace?.markWarmupDone()
+
+            sessionLock.write {
+                weights = LoadedWeights(extractor, session)
+            }
+            isModelVerified = true
+            val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
+            lastLoadMs = elapsedMs
+            val currentLoad = ++loadCount
+            lastAccessMs = nowMs()
+            reloadTrace?.finish(modelTrace)
+            return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
+        }
+    }
+
+    /**
+     * Releases the FUSION-3 ORT session and feature tables from RAM while retaining
+     * metadata, thresholds, local blocklist, and the LRU prediction cache.
+     * Uses [sessionLock] write lock so concurrent inference calls finish cleanly before closing.
+     */
+    fun offload(): Long {
+        if (weights == null) return 0L
+        synchronized(loadLock) {
+            if (weights == null) return 0L
+            val startNs = System.nanoTime()
+            val offloadTrace = AiReloadProfilerHooks.beginOffload(this)
+            val prev: LoadedWeights?
+            sessionLock.write {
+                prev = weights
+                weights = null
+            }
+            if (prev != null) {
+                runCatching { prev.session.close() }
+            }
+            val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
+            offloadCount++
+            offloadTrace?.finish()
+            return elapsedMs
+        }
+    }
+
+    /** Refreshes the idle access timestamp when heavy weights are resident in RAM. */
+    internal fun touchAccess() {
+        if (weights != null) {
+            lastAccessMs = nowMs()
+        }
+    }
+
+    /** Returns remaining milliseconds before [idleTimeoutMs] expires, or 0 if already expired/offloaded. */
+    internal fun remainingIdleMs(idleTimeoutMs: Long, currentMs: Long = nowMs()): Long {
+        if (idleTimeoutMs <= 0L || weights == null) return 0L
+        return (idleTimeoutMs - (currentMs - lastAccessMs).coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
+    /** Offloads heavy ML weights if [idleTimeoutMs] has elapsed since the last ML access. */
+    fun maybeOffloadIfIdle(idleTimeoutMs: Long, currentMs: Long = nowMs()): Boolean {
+        if (idleTimeoutMs <= 0L || weights == null) return false
+        if ((currentMs - lastAccessMs) < idleTimeoutMs) return false
+        synchronized(loadLock) {
+            if (weights == null || (currentMs - lastAccessMs) < idleTimeoutMs) return false
+            offload()
+            return true
+        }
+    }
+
+    fun clearCache() {
+        synchronized(cacheLock) { cache.clear() }
+    }
+
+    fun isLocalBlocklisted(domain: String): Boolean {
+        val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        if (trimmed.isEmpty() || '.' !in trimmed) return false
+        val norm = BrandAndLureAnalyzer.normalizeDomain(trimmed)
+        var candidate = if (norm.isValid) norm.asciiFqdn else trimmed
+        if (candidate in localBlocklist) return true
+        while (candidate.contains('.')) {
+            candidate = candidate.substringAfter('.')
+            if (candidate in localBlocklist) return true
+        }
+        return false
+    }
+
+    private fun shouldBlockDnsScore(
+        cached: CachedScore,
+        profile: SensitivityProfile,
+        minThreshold: Double = 0.0
+    ): Boolean = shouldBlockDnsGate(
+        probability = cached.probability,
+        effectiveThreshold = maxOf(thresholds.thresholdFor(profile), minThreshold),
+        isOfficialBrand = cached.isOfficialBrand,
+        signals = cached.signals,
+        hasStrongRandomToken = cached.hasStrongRandomToken
+    )
+
+    private fun shouldBlockCnameScore(cached: CachedScore): Boolean {
+        if (cached.isOfficialBrand) return false
+        if (cached.probability < thresholds.thresholdFor(SensitivityProfile.STRICT)) return false
+        return cached.signals.any { it in CNAME_PHISHING_SIGNALS }
+    }
+
+    /**
+     * Non-waking fast check for the DNS TUN reader hot path.
+     * - Returns `true` or `false` immediately on ignored suffixes, local blocklist hits,
+     *   LRU cache hits, or when ML weights are already hot in RAM.
+     * - Returns `null` ONLY when ML weights are currently offloaded and the domain is a
+     *   cache miss, signaling the caller to wake weights on a worker thread.
+     */
+    fun quickCheckDns(
+        domain: String,
+        profile: SensitivityProfile = SensitivityProfile.BALANCED,
+        minThreshold: Double = 0.0
+    ): Boolean? {
+        val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        if (trimmed.isEmpty() || '.' !in trimmed) return false
+        for (ignored in IGNORED_LOCAL_SUFFIXES) {
+            if (trimmed == ignored.removePrefix(".") || trimmed.endsWith(ignored)) return false
+        }
+        val norm = BrandAndLureAnalyzer.normalizeDomain(trimmed)
+        if (!norm.isValid) return false
+        if (isLocalBlocklisted(norm.asciiFqdn)) return true
+        val key = scoreKey(norm)
+        synchronized(cacheLock) {
+            cache[key]?.let { cached ->
+                if (weights != null) lastAccessMs = nowMs()
+                return shouldBlockDnsScore(cached, profile, minThreshold)
+            }
+        }
+        val score = sessionLock.read {
+            val w = weights ?: return null
+            evaluateWithWeights(norm, w, key)
+        }
+        return shouldBlockDnsScore(score, profile, minThreshold)
+    }
+
+    /** Full DNS-path decision; automatically wakes ML weights on demand if offloaded. */
+    fun shouldBlockDns(
+        domain: String,
+        profile: SensitivityProfile = SensitivityProfile.BALANCED,
+        minThreshold: Double = 0.0
+    ): Boolean {
+        quickCheckDns(domain, profile, minThreshold)?.let { return it }
+        val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        val norm = BrandAndLureAnalyzer.normalizeDomain(trimmed)
+        if (!norm.isValid) return false
+        val score = evaluateNormalized(norm)
+        return shouldBlockDnsScore(score, profile, minThreshold)
+    }
+
+    /** Non-waking fast check for cross-domain CNAME targets using STRICT semantic phishing rules. */
+    fun quickCheckCnameDns(domain: String): Boolean? {
+        val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        if (trimmed.isEmpty() || '.' !in trimmed) return false
+        for (ignored in IGNORED_LOCAL_SUFFIXES) {
+            if (trimmed == ignored.removePrefix(".") || trimmed.endsWith(ignored)) return false
+        }
+        val norm = BrandAndLureAnalyzer.normalizeDomain(trimmed)
+        if (!norm.isValid) return false
+        if (norm.asciiFqdn in localBlocklist || isLocalBlocklisted(norm.asciiFqdn)) return true
+        val key = scoreKey(norm)
+        synchronized(cacheLock) {
+            cache[key]?.let { cached ->
+                if (weights != null) lastAccessMs = nowMs()
+                return shouldBlockCnameScore(cached)
+            }
+        }
+        val score = sessionLock.read {
+            val w = weights ?: return null
+            evaluateWithWeights(norm, w, key)
+        }
+        return shouldBlockCnameScore(score)
+    }
+
+    /** Full CNAME-target decision; wakes ML weights on demand if offloaded. */
+    fun shouldBlockCnameDns(domain: String): Boolean {
+        quickCheckCnameDns(domain)?.let { return it }
+        val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
+        val norm = BrandAndLureAnalyzer.normalizeDomain(trimmed)
+        if (!norm.isValid) return false
+        val score = evaluateNormalized(norm)
+        return shouldBlockCnameScore(score)
+    }
+
+    /** Full user-facing assessment for a pasted URL or domain name; checks blocklist & cache before waking ML. */
+    fun assess(
+        rawInput: String,
+        profile: SensitivityProfile = SensitivityProfile.BALANCED
+    ): Assessment? {
+        val startNs = System.nanoTime()
+        val norm = BrandAndLureAnalyzer.normalizeDomain(rawInput)
+        if (!norm.isValid) return null
+        val threshold = thresholds.thresholdFor(profile)
+
+        if (norm.asciiFqdn in localBlocklist) {
+            val micros = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000L
+            return Assessment(
+                input = rawInput.trim(),
+                normalizedDomain = norm.asciiFqdn,
+                probability = 1.0,
+                rawLogit = 30.0,
+                verdict = RiskVerdict.PHISHING,
+                blockThreshold = threshold,
+                tLow = thresholds.tLow,
+                isOfficialBrand = false,
+                matchedBrand = null,
+                signals = listOf(SignalCode.LOCAL_BLOCKLIST),
+                inferenceMicros = micros
+            )
+        }
+
+        val cached = evaluateNormalized(norm)
+        val verdict = when {
+            cached.isOfficialBrand -> RiskVerdict.SAFE
+            cached.probability >= threshold -> RiskVerdict.PHISHING
+            cached.probability >= thresholds.tLow -> RiskVerdict.SUSPICIOUS
+            else -> RiskVerdict.SAFE
+        }
+        val micros = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000L
+        return Assessment(
+            input = rawInput.trim(),
+            normalizedDomain = norm.asciiFqdn,
+            probability = cached.probability,
+            rawLogit = cached.rawLogit,
+            verdict = verdict,
+            blockThreshold = threshold,
+            tLow = thresholds.tLow,
+            isOfficialBrand = cached.isOfficialBrand,
+            matchedBrand = cached.matchedBrand,
+            signals = cached.signals,
+            inferenceMicros = micros
+        )
+    }
+
+    private fun openMarkovBuffer(): ByteBuffer {
+        openMappedAsset?.let { mapper ->
+            return mapper(MarkovBinaryIndex.ASSET_FILE_NAME)
+        }
+        openAsset(MarkovBinaryIndex.ASSET_FILE_NAME).use { stream ->
+            if (stream is FileInputStream) {
+                val channel = stream.channel
+                val size = channel.size()
+                check(size in MarkovBinaryIndex.HEADER_BYTES.toLong()..MarkovBinaryIndex.MAX_INDEX_BYTES.toLong()) {
+                    "Markov binary index size out of bounds: $size"
+                }
+                return channel.map(FileChannel.MapMode.READ_ONLY, 0L, size)
+            }
+            val out = ByteArrayOutputStream(65_536)
+            val buf = ByteArray(MODEL_READ_CHUNK_BYTES)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                if (n > MarkovBinaryIndex.MAX_INDEX_BYTES - total) {
+                    throw IllegalStateException("Markov binary index exceeds ${MarkovBinaryIndex.MAX_INDEX_BYTES} byte limit")
+                }
+                out.write(buf, 0, n)
+                total += n
+            }
+            return ByteBuffer.wrap(out.toByteArray())
+        }
+    }
+
+    private fun evaluateNormalized(norm: BrandAndLureAnalyzer.NormalizedDomain): CachedScore {
+        val key = scoreKey(norm)
+        synchronized(cacheLock) {
+            cache[key]?.let { return it }
+        }
+        while (true) {
+            sessionLock.read {
+                val w = weights
+                if (w != null) {
+                    return evaluateWithWeights(norm, w, key)
+                }
+            }
+            loadWeights()
+        }
+    }
+
+    private fun runOrtInference(
+        extractor: DomainFeatureExtractor,
+        session: OrtSession,
+        norm: BrandAndLureAnalyzer.NormalizedDomain
+    ): Pair<Double, DomainFeatureExtractor.ExtractedFeatures> {
+        val extracted = extractor.extract(norm)
+        val env = OrtEnvironment.getEnvironment()
+
+        var tText: OnnxTensor? = null
+        var tStruct: OnnxTensor? = null
+        var tBody: OnnxTensor? = null
+        var tChar: OnnxTensor? = null
+        var tInfra: OnnxTensor? = null
+        val rawProb: Double
+        try {
+            tText = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(extracted.text),
+                longArrayOf(1L, Fusion2Encoders.TEXT_BINS.toLong())
+            )
+            tStruct = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(extracted.structure),
+                longArrayOf(1L, FEATURE_COUNT.toLong())
+            )
+            tBody = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(extracted.bodyText),
+                longArrayOf(1L, Fusion2Encoders.BODY_BINS.toLong())
+            )
+            tChar = OnnxTensor.createTensor(
+                env,
+                LongBuffer.wrap(extracted.charIds),
+                longArrayOf(1L, Fusion2Encoders.CHAR_MAX_LEN.toLong())
+            )
+            tInfra = OnnxTensor.createTensor(
+                env,
+                FloatBuffer.wrap(extracted.infraFeatures),
+                longArrayOf(1L, InfraFeatureExtractor.INFRA_FEATURE_COUNT.toLong())
+            )
+            val inputs = mapOf(
+                "text" to tText,
+                "structure" to tStruct,
+                "body_text" to tBody,
+                "char_ids" to tChar,
+                "infra_features" to tInfra
+            )
+            rawProb = session.run(inputs).use { result ->
+                val tensor = result.get("phishing_score").orElse(null) as? OnnxTensor
+                    ?: error("FUSION-3 ORT output phishing_score is missing or is not a tensor")
+                val shape = tensor.info.shape
+                check(tensor.info.type == OnnxJavaType.FLOAT &&
+                    shape.size == 2 && shape[0] == 1L && shape[1] == 1L) {
+                    "Unexpected FUSION-3 ORT phishing_score tensor: ${tensor.info}"
+                }
+                tensor.floatBuffer.get(0).toDouble()
+            }
+        } finally {
+            runCatching { tText?.close() }
+            runCatching { tStruct?.close() }
+            runCatching { tBody?.close() }
+            runCatching { tChar?.close() }
+            runCatching { tInfra?.close() }
+        }
+        check(rawProb in 0.0..1.0) { "Invalid FUSION-3 ORT probability: $rawProb" }
+        return rawProb to extracted
+    }
+
+    private fun evaluateWithWeights(
+        norm: BrandAndLureAnalyzer.NormalizedDomain,
+        w: LoadedWeights,
+        key: ScoreKey
+    ): CachedScore {
+        lastAccessMs = nowMs()
+        val (prob, extracted) = runOrtInference(w.extractor, w.session, norm)
+
+        val pClamped = prob.coerceIn(1e-7, 1.0 - 1e-7)
+        val rawLogit = ln(pClamped / (1.0 - pClamped))
+        val bl = extracted.brandLure
+        val isOfficial = bl.isOfficialBrandDomain &&
+            !BrandAndLureAnalyzer.isSharedHostingHost(norm.asciiFqdn, extracted.parsed)
+        val signals = buildSignals(extracted.structure, extracted.parsed, bl, isOfficial)
+        val sld = extracted.parsed.sld
+        val sldDigits = sld.count { it in '0'..'9' }
+        val hasStrongRandomToken = extracted.structure[21] > 0.0f ||
+            (sld.length >= 12 && sldDigits >= 4 && extracted.structure[82] >= 0.88f)
+        val cached = CachedScore(
+            probability = prob,
+            rawLogit = rawLogit,
+            isOfficialBrand = isOfficial,
+            matchedBrand = bl.matchedBrand,
+            signals = signals,
+            hasStrongRandomToken = hasStrongRandomToken
+        )
+        synchronized(cacheLock) {
+            cache[key] = cached
+        }
+        return cached
+    }
+
+    companion object {
+        const val FEATURE_COUNT = 141
+        const val INFRA_FEATURE_COUNT = InfraFeatureExtractor.INFRA_FEATURE_COUNT
+        const val MAX_MODEL_BYTES = 16 * 1024 * 1024
+        const val VPN_EXTREME_THRESHOLD = 0.76
+        private const val MODEL_READ_CHUNK_BYTES = 8192
+        private const val WARMUP_PROBE_DOMAIN = "wikipedia.org"
+        private const val MAX_CACHE_ENTRIES = 4096
+        private const val DGA_AUTO_BLOCK_THRESHOLD = 0.99
+        private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
+
+        private val SEMANTIC_PHISHING_SIGNALS = setOf(
+            SignalCode.BRAND_IMPERSONATION,
+            SignalCode.TYPOSQUAT,
+            SignalCode.HOMOGLYPH_OR_PUNYCODE,
+            SignalCode.PHISHING_LURE_KEYWORDS,
+            SignalCode.PRIVATE_HOSTING_SUFFIX,
+            SignalCode.SUSPICIOUS_STRUCTURE
+        )
+
+        private val CNAME_PHISHING_SIGNALS = setOf(
+            SignalCode.BRAND_IMPERSONATION,
+            SignalCode.TYPOSQUAT,
+            SignalCode.HOMOGLYPH_OR_PUNYCODE,
+            SignalCode.PHISHING_LURE_KEYWORDS
+        )
+
+        private val IGNORED_LOCAL_SUFFIXES = arrayOf(
+            ".local", ".lan", ".home", ".arpa", ".internal", ".localhost", ".localdomain", ".corp", ".intranet"
+        )
+
+        internal fun buildSignals(
+            f: FloatArray,
+            parsed: PslParser.ParsedDomain,
+            bl: BrandAndLureAnalyzer.BrandLureResult,
+            isOfficial: Boolean
+        ): List<String> {
+            if (isOfficial) return listOf(SignalCode.OFFICIAL_BRAND)
+            val list = ArrayList<String>(5)
+            if (bl.totalUnofficialMatches > 0 || bl.impersonationInSubOtherSld || bl.skeletonMatchUnofficial > 0) {
+                list.add(SignalCode.BRAND_IMPERSONATION)
+            }
+            if (bl.typosquatFlag || bl.uzTyposquatFlag) {
+                list.add(SignalCode.TYPOSQUAT)
+            }
+            if (bl.hasPunycode || bl.confusableCharCount > 0 || bl.mixedScriptLabelCount > 0) {
+                list.add(SignalCode.HOMOGLYPH_OR_PUNYCODE)
+            }
+            if (bl.totalLureCount > 0 || bl.hasBotOrFormLure) {
+                list.add(SignalCode.PHISHING_LURE_KEYWORDS)
+            }
+            if (parsed.isPrivateSuffix) {
+                list.add(SignalCode.PRIVATE_HOSTING_SUFFIX)
+            }
+            // Base 141-feature indices: f[82]=str_sld_norm_entropy, f[24]=lex_markov_3gram_oov_rate_sld, f[21]=lex_has_long_hex_token
+            if (f[82] >= 0.88f || f[24] >= 0.35f || f[21] > 0.0f) {
+                list.add(SignalCode.HIGH_ENTROPY_OR_RANDOM)
+            }
+            // Base 141-feature indices: f[69]=str_hyphen_count_sld, f[79]=str_has_tld_token_in_non_suffix, f[128]=uz_lure_non_uz_tld
+            if (f[69] >= 2.0f || f[79] > 0.0f || f[128] > 0.0f || bl.brandWithDigitsFlag || bl.brandPlusHyphenFlag || bl.xLeetspeakNearBrandOrLure) {
+                list.add(SignalCode.SUSPICIOUS_STRUCTURE)
+            }
+            return list
+        }
+
+        internal fun shouldBlockDnsGate(
+            probability: Double,
+            effectiveThreshold: Double,
+            isOfficialBrand: Boolean,
+            signals: List<String>,
+            hasStrongRandomToken: Boolean
+        ): Boolean {
+            if (isOfficialBrand) return false
+            if (probability < effectiveThreshold) return false
+            if (signals.any { it in SEMANTIC_PHISHING_SIGNALS }) return true
+            return probability >= DGA_AUTO_BLOCK_THRESHOLD && hasStrongRandomToken
+        }
+
+        private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+
+        internal fun readVerifiedModelBytes(
+            input: InputStream,
+            expectedSha256: String,
+            expectedSizeBytes: Long?,
+            maxBytes: Int = MAX_MODEL_BYTES,
+            modelTrace: AiReloadProfilerHooks.ModelReadTrace? = null
+        ): ByteArray {
+            val normalizedSha = expectedSha256.trim().lowercase(Locale.ROOT)
+            check(SHA256_HEX_RE.matches(normalizedSha)) {
+                "Invalid expected model SHA-256"
+            }
+            check(maxBytes > 0) { "Invalid maxBytes: $maxBytes" }
+            if (expectedSizeBytes != null) {
+                check(expectedSizeBytes in 1L..maxBytes.toLong()) {
+                    "Expected model size $expectedSizeBytes exceeds cap $maxBytes"
+                }
+            }
+            val cap = if (expectedSizeBytes != null) {
+                minOf(expectedSizeBytes, maxBytes.toLong()).toInt()
+            } else {
+                maxBytes
+            }
+            val out = ByteArrayOutputStream(expectedSizeBytes?.toInt() ?: 65_536)
+            val dInit0 = modelTrace?.nowNs() ?: 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            if (modelTrace != null) modelTrace.addShaNs(dInit0)
+            val buffer = ByteArray(MODEL_READ_CHUNK_BYTES)
+            var total = 0
+            while (true) {
+                val r0 = modelTrace?.nowNs() ?: 0L
+                val n = input.read(buffer)
+                if (modelTrace != null) modelTrace.addReadNs(r0)
+                if (n < 0) break
+                if (n == 0) continue
+                if (n > cap - total) {
+                    throw IllegalStateException("Model asset exceeds size limit ($cap bytes)")
+                }
+                val d0 = modelTrace?.nowNs() ?: 0L
+                digest.update(buffer, 0, n)
+                if (modelTrace != null) modelTrace.addShaNs(d0)
+                val w0 = modelTrace?.nowNs() ?: 0L
+                out.write(buffer, 0, n)
+                if (modelTrace != null) modelTrace.addReadNs(w0)
+                total += n
+            }
+            if (total <= 0) {
+                throw IllegalStateException("Model asset is empty")
+            }
+            if (expectedSizeBytes != null && total.toLong() != expectedSizeBytes) {
+                throw IllegalStateException("Model asset size mismatch: expected $expectedSizeBytes, got $total")
+            }
+            val f0 = modelTrace?.nowNs() ?: 0L
+            val expectedDigest = ByteArray(32) { i ->
+                normalizedSha.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            if (!MessageDigest.isEqual(digest.digest(), expectedDigest)) {
+                throw SecurityException("Model asset SHA-256 mismatch")
+            }
+            if (modelTrace != null) modelTrace.addShaNs(f0)
+            val b0 = modelTrace?.nowNs() ?: 0L
+            val bytes = out.toByteArray()
+            if (modelTrace != null) modelTrace.addReadNs(b0)
+            return bytes
+        }
+
+        /**
+         * Creates a classifier instance. When [lazyLoad] is true, only the tiny lightweight
+         * shell (metadata, thresholds, local blocklist) is loaded (~200 KB) and
+         * heavy ML weights load swiftly on first cache-miss inference.
+         */
+        fun load(
+            lazyLoad: Boolean = false,
+            openMappedAsset: ((String) -> ByteBuffer)? = null,
+            openAsset: (String) -> InputStream
+        ): PhishingDomainClassifier {
+            val meta = readMetadata(openAsset("metadata.json"))
+            val thresholds = readThresholds(openAsset("thresholds.json"), meta.modelSha256)
+            val localBlocklist = readLocalBlocklist(openAsset("local_blocklist.json.gz"))
+            val classifier = PhishingDomainClassifier(
+                bundleVersion = meta.bundleVersion,
+                ortVersion = meta.ortVersion,
+                modelFile = meta.modelFile,
+                expectedModelSha256 = meta.modelSha256,
+                expectedModelSizeBytes = meta.modelSizeBytes,
+                thresholds = thresholds,
+                localBlocklist = localBlocklist,
+                openMappedAsset = openMappedAsset,
+                openAsset = openAsset
+            )
+            if (!lazyLoad) {
+                classifier.loadWeights()
+            }
+            return classifier
+        }
+
+        private data class BundleMeta(
+            val bundleVersion: String,
+            val ortVersion: String,
+            val modelFile: String,
+            val modelSha256: String,
+            val modelSizeBytes: Long?
+        )
+
+        internal fun readBundleVersion(input: InputStream): String {
+            var version = ""
+            ModelJsonReader.openAutoDecompress(input).use { stream ->
+                val reader = ModelJsonReader(stream)
+                reader.readObject { key ->
+                    if (key == "bundle_version") {
+                        version = reader.readString().trim()
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+            }
+            return version
+        }
+
+        private fun readMetadata(input: InputStream): BundleMeta {
+            var version = "FUSION-3"
+            var ortVersion = "1.20.0"
+            var modelFile = "model_int8.ort"
+            var modelSha256 = ""
+            val fileSizes = HashMap<String, Long>(16)
+            ModelJsonReader.openAutoDecompress(input).use { stream ->
+                val reader = ModelJsonReader(stream)
+                reader.readObject { key ->
+                    when (key) {
+                        "bundle_version" -> version = reader.readString()
+                        "ort_version" -> ortVersion = reader.readString()
+                        "model_file" -> modelFile = reader.readString().trim()
+                        "model_sha256" -> modelSha256 = reader.readString().trim().lowercase(Locale.ROOT)
+                        "file_sizes_bytes" -> reader.readObject { fileKey ->
+                            fileSizes[fileKey] = reader.readLong()
+                        }
+                        else -> reader.skipValue()
+                    }
+                }
+            }
+            check(modelFile.isNotBlank() && '/' !in modelFile && '\\' !in modelFile && ".." !in modelFile) {
+                "Invalid model_file in metadata.json: $modelFile"
+            }
+            check(SHA256_HEX_RE.matches(modelSha256)) {
+                "Missing or invalid model_sha256 in metadata.json"
+            }
+            val expectedSize = fileSizes[modelFile]
+            if (expectedSize != null) {
+                check(expectedSize in 1L..MAX_MODEL_BYTES.toLong()) {
+                    "Invalid model size in metadata.json: $expectedSize"
+                }
+            }
+            return BundleMeta(version, ortVersion, modelFile, modelSha256, expectedSize)
+        }
+
+        private fun readLocalBlocklist(input: InputStream): Set<String> {
+            val hosts = HashSet<String>(16)
+            ModelJsonReader.openAutoDecompress(input).use { stream ->
+                val reader = ModelJsonReader(stream)
+                reader.readObject { key ->
+                    if (key == "hosts") {
+                        reader.readArray {
+                            val h = reader.readString().trim().lowercase(Locale.ROOT)
+                            if (h.isNotEmpty()) hosts.add(h)
+                        }
+                    } else {
+                        reader.skipValue()
+                    }
+                }
+            }
+            return hosts
+        }
+
+        private fun readThresholds(input: InputStream, modelSha256: String): ThresholdConfig {
+            var tLow = 0.4026472270488739
+            var tHigh = 0.673464834690094
+            val map = HashMap<SensitivityProfile, Double>(4)
+            ModelJsonReader.openAutoDecompress(input).use { stream ->
+                val reader = ModelJsonReader(stream)
+                reader.readObject { key ->
+                    when (key) {
+                        "t_low" -> tLow = reader.readDouble()
+                        "t_high" -> tHigh = reader.readDouble()
+                        "model_sha256" -> check(reader.readString().trim().equals(modelSha256, ignoreCase = true)) {
+                            "Thresholds were exported for a different FUSION-3 ORT model"
+                        }
+                        "comparison" -> check(reader.readString() == ">=") { "Unexpected threshold comparison" }
+                        "profiles" -> reader.readObject { profileKey ->
+                            val profile = SensitivityProfile.values().firstOrNull { it.jsonKey == profileKey }
+                                ?: if (profileKey == "balanced_0.4pct_fpr" || profileKey == "balanced_0.5pct_fpr") {
+                                    SensitivityProfile.BALANCED
+                                } else null
+                            var threshold: Double? = null
+                            reader.readObject { field ->
+                                if (field == "threshold") threshold = reader.readDouble() else reader.skipValue()
+                            }
+                            if (profile != null && threshold != null) {
+                                map.putIfAbsent(profile, threshold!!)
+                            }
+                        }
+                        else -> reader.skipValue()
+                    }
+                }
+            }
+            check(tLow in 0.0..1.0 && tHigh in tLow..1.0 && map.values.all { it in 0.0..1.0 }) {
+                "Invalid FUSION-3 probability thresholds"
+            }
+            return ThresholdConfig(tLow, tHigh, map)
+        }
+    }
+}
