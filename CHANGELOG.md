@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (2026-12-11)
+## 1.0.1b (2026-12-11)
 
 - **Faster AI Model Loading & 30 s Screen-Off Offload:** Added `"ort"` to `androidResources.noCompress` in `app/build.gradle.kts` for uncompressed APK mapping via `AiPhishingStore.openMappedBundledAsset` and direct `ByteBuffer` `OrtSession` creation (`PhishingDomainClassifier`), 3-lane parallel session/feature-table initialization, faster buffered JSON/PSL/brand-prefix initialization (`ModelJsonReader`, `BrandAndLureAnalyzer`, `PslParser`, `DomainFeatureExtractor`), repeat-reload SHA-256/warmup skip once verified on mapped assets, and `30 s` delayed screen-off offload (`ScreenOffOffloadController`, `SCREEN_OFF_OFFLOAD_MS`) triggered via `Quad9VpnService` `ACTION_SCREEN_OFF` and cancelled on `ACTION_SCREEN_ON`. Added `ScreenOffOffloadControllerTest`.
 - **Dynamic Scoped Accessibility Service (`InstallGuardService`, `AccessibilityScopePolicy`):** Removed default `typeWindowsChanged` from `res/xml/guard_accessibility.xml`; dynamically updated `serviceInfo` (`eventTypes` and `packageNames`) via `AccessibilityScopePolicy` so monitoring is disabled when off/paused (non-empty self-package scope), limited to verified system installers plus installed non-excluded supported browsers only while VPN web protection is active, and temporarily widened only while a warning overlay is shown or an installer dismissal is in flight. Added cached preferences, URL bar memoization, and zero-latency leading + `150 ms` trailing `BrowserContentThrottle`. Added `AccessibilityScopePolicyTest`.
