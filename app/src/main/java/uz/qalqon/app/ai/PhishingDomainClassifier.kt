@@ -3,9 +3,11 @@ package uz.qalqon.app.ai
 import ai.onnxruntime.OnnxJavaType
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtException
 import ai.onnxruntime.OrtSession
 import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.FloatBuffer
@@ -14,6 +16,13 @@ import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.LinkedHashMap
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.concurrent.read
 import kotlin.concurrent.write
@@ -44,7 +53,13 @@ class PhishingDomainClassifier private constructor(
 ) {
     private class LoadedWeights(
         val extractor: DomainFeatureExtractor,
-        val session: OrtSession
+        val session: OrtSession,
+        val mappedModelBuffer: ByteBuffer? = null
+    )
+
+    private class LoadedModelSession(
+        val session: OrtSession,
+        val mappedModelBuffer: ByteBuffer?
     )
 
     private val loadLock = Any()
@@ -109,81 +124,272 @@ class PhishingDomainClassifier private constructor(
             }
             val startNs = System.nanoTime()
             val reloadTrace = AiReloadProfilerHooks.beginReload(this)
-            val psl = PslParser.load(openAsset("psl_rules.json.gz"))
-            reloadTrace?.markPsl()
-            val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
-            reloadTrace?.markBrands()
-            val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
-            val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
-            reloadTrace?.markBenignMarkov()
-            val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
-            reloadTrace?.markPhishMarkov()
-            val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
-            reloadTrace?.markMainstreamBenignMarkov()
-            val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
-            reloadTrace?.markMainstreamPhishMarkov()
-            val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
-            reloadTrace?.markSuffixPriors()
-            val tokenPriors = DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz"))
-            reloadTrace?.markTokenPriors()
-            val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
+            val needsWarmup = !isModelVerified
 
-            val extractor = DomainFeatureExtractor(
-                psl = psl,
-                benignMarkov = benignMarkov,
-                phishMarkov = phishMarkov,
-                mainstreamBenignMarkov = mainstreamBenignMarkov,
-                mainstreamPhishMarkov = mainstreamPhishMarkov,
-                suffixPriors = suffixPriors,
-                tokenPriors = tokenPriors,
-                brandAndLure = brands,
-                infraExtractor = infraExtractor
-            )
-            reloadTrace?.markExtractorInit()
+            if (reloadTrace != null) {
+                val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+                reloadTrace.markPsl()
+                val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
+                reloadTrace.markBrands()
+                val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
+                val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
+                reloadTrace.markBenignMarkov()
+                val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
+                reloadTrace.markPhishMarkov()
+                val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
+                reloadTrace.markMainstreamBenignMarkov()
+                val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
+                reloadTrace.markMainstreamPhishMarkov()
+                val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
+                reloadTrace.markSuffixPriors()
+                val tokenPriors = DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz"))
+                reloadTrace.markTokenPriors()
+                val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
 
-            val modelTrace = reloadTrace?.newModelReadTrace()
-            val modelBytes = openAsset(modelFile).use {
-                readVerifiedModelBytes(
-                    it,
-                    expectedModelSha256,
-                    expectedModelSizeBytes,
-                    MAX_MODEL_BYTES,
-                    modelTrace
+                val extractor = DomainFeatureExtractor(
+                    psl = psl,
+                    benignMarkov = benignMarkov,
+                    phishMarkov = phishMarkov,
+                    mainstreamBenignMarkov = mainstreamBenignMarkov,
+                    mainstreamPhishMarkov = mainstreamPhishMarkov,
+                    suffixPriors = suffixPriors,
+                    tokenPriors = tokenPriors,
+                    brandAndLure = brands,
+                    infraExtractor = infraExtractor
                 )
-            }
-            reloadTrace?.markModelBytesRead()
-            val env = OrtEnvironment.getEnvironment()
-            val session = OrtSession.SessionOptions().use { opts ->
-                opts.setIntraOpNumThreads(2)
-                opts.setInterOpNumThreads(1)
-                env.createSession(modelBytes, opts)
-            }
-            reloadTrace?.markOrtSessionCreated()
+                reloadTrace.markExtractorInit()
 
+                val modelTrace = reloadTrace.newModelReadTrace()
+                val loadedModel = loadModelAndCreateSession(modelTrace, reloadTrace)
+                try {
+                    if (needsWarmup) {
+                        val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
+                        check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
+                        val (warmupProb, _) = runOrtInference(extractor, loadedModel.session, warmupNorm)
+                        check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
+                            "Invalid warmup prediction: $warmupProb"
+                        }
+                    }
+                } catch (t: Throwable) {
+                    runCatching { loadedModel.session.close() }
+                    loadedModel.mappedModelBuffer?.limit()
+                    throw t
+                }
+                reloadTrace.markWarmupDone()
+
+                sessionLock.write {
+                    weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
+                }
+                isModelVerified = true
+                val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
+                lastLoadMs = elapsedMs
+                val currentLoad = ++loadCount
+                lastAccessMs = nowMs()
+                reloadTrace.finish(modelTrace)
+                return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
+            }
+
+            // Production 3-lane parallel initialization:
+            // Lane 1: ORT model verification + OrtSession creation
+            // Lane 2: Large token_priors.json.gz parsing (~25k entries)
+            // Lane 3 (caller): PSL, brands, mapped Markov tables, suffix priors, infra taxonomy
+            val modelFuture = loadExecutor.submit(Callable {
+                loadModelAndCreateSession(modelTrace = null, reloadTrace = null)
+            })
+            val tokenFuture = loadExecutor.submit(Callable {
+                DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz"))
+            })
+            var loadedModel: LoadedModelSession? = null
             try {
-                val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
-                check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
-                val (warmupProb, _) = runOrtInference(extractor, session, warmupNorm)
-                check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
-                    "Invalid warmup prediction: $warmupProb"
+                val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+                val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
+                val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
+                val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
+                val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
+                val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
+                val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
+                val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
+                val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
+
+                val tokenPriors = awaitFuture(tokenFuture)
+                val extractor = DomainFeatureExtractor(
+                    psl = psl,
+                    benignMarkov = benignMarkov,
+                    phishMarkov = phishMarkov,
+                    mainstreamBenignMarkov = mainstreamBenignMarkov,
+                    mainstreamPhishMarkov = mainstreamPhishMarkov,
+                    suffixPriors = suffixPriors,
+                    tokenPriors = tokenPriors,
+                    brandAndLure = brands,
+                    infraExtractor = infraExtractor
+                )
+                loadedModel = awaitFuture(modelFuture)
+                if (needsWarmup) {
+                    val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
+                    check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
+                    val (warmupProb, _) = runOrtInference(extractor, loadedModel.session, warmupNorm)
+                    check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
+                        "Invalid warmup prediction: $warmupProb"
+                    }
+                }
+                sessionLock.write {
+                    weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
                 }
             } catch (t: Throwable) {
-                runCatching { session.close() }
+                val toClose = loadedModel ?: runCatching { modelFuture.get() }.getOrNull()
+                if (toClose != null) {
+                    runCatching { toClose.session.close() }
+                    toClose.mappedModelBuffer?.limit()
+                }
+                tokenFuture.cancel(false)
                 throw t
-            }
-            reloadTrace?.markWarmupDone()
-
-            sessionLock.write {
-                weights = LoadedWeights(extractor, session)
             }
             isModelVerified = true
             val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
             lastLoadMs = elapsedMs
             val currentLoad = ++loadCount
             lastAccessMs = nowMs()
-            reloadTrace?.finish(modelTrace)
             return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
         }
+    }
+
+    private fun <T> awaitFuture(future: Future<T>): T = try {
+        future.get()
+    } catch (e: ExecutionException) {
+        throw (e.cause ?: e)
+    }
+
+    private fun openMappedOrStreamModel(): Pair<ByteBuffer?, InputStream?> {
+        if (openMappedAsset != null) {
+            val mapped = try {
+                openMappedAsset.invoke(modelFile)
+            } catch (_: IOException) {
+                null
+            } catch (_: UnsupportedOperationException) {
+                null
+            }
+            if (mapped != null) return mapped to null
+            return null to openAsset(modelFile)
+        }
+        val raw = openAsset(modelFile)
+        if (raw is FileInputStream) {
+            val mapped = raw.use { fis ->
+                val ch = fis.channel
+                val size = ch.size()
+                check(size in 1L..MAX_MODEL_BYTES.toLong()) {
+                    if (size <= 0L) "Model asset is empty"
+                    else "Model asset exceeds size limit ($MAX_MODEL_BYTES bytes)"
+                }
+                ch.map(FileChannel.MapMode.READ_ONLY, 0L, size)
+            }
+            return mapped to null
+        }
+        return null to raw
+    }
+
+    private fun verifyMappedModelBuffer(
+        buf: ByteBuffer,
+        verifySha256: Boolean,
+        modelTrace: AiReloadProfilerHooks.ModelReadTrace?
+    ) {
+        val dup = buf.duplicate()
+        val size = dup.remaining()
+        if (size <= 0) throw IllegalStateException("Model asset is empty")
+        if (size > MAX_MODEL_BYTES) {
+            throw IllegalStateException("Model asset exceeds size limit ($MAX_MODEL_BYTES bytes)")
+        }
+        if (expectedModelSizeBytes != null && size.toLong() != expectedModelSizeBytes) {
+            throw IllegalStateException("Model asset size mismatch: expected $expectedModelSizeBytes, got $size")
+        }
+        if (verifySha256) {
+            val normalizedSha = expectedModelSha256.trim().lowercase(Locale.ROOT)
+            check(SHA256_HEX_RE.matches(normalizedSha)) {
+                "Invalid expected model SHA-256"
+            }
+            val d0 = modelTrace?.nowNs() ?: 0L
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(dup)
+            val expectedDigest = ByteArray(32) { i ->
+                normalizedSha.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            if (!MessageDigest.isEqual(digest.digest(), expectedDigest)) {
+                throw SecurityException("Model asset SHA-256 mismatch")
+            }
+            if (modelTrace != null) modelTrace.addShaNs(d0)
+        }
+    }
+
+    private fun createOrtSessionFromMapped(env: OrtEnvironment, mappedBuf: ByteBuffer): OrtSession {
+        if (mappedBuf.isDirect) {
+            try {
+                return OrtSession.SessionOptions().use { opts ->
+                    opts.setIntraOpNumThreads(2)
+                    opts.setInterOpNumThreads(1)
+                    opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                    opts.addConfigEntry("session.use_ort_model_bytes_directly", "1")
+                    opts.addConfigEntry("session.use_ort_model_bytes_for_initializers", "1")
+                    env.createSession(mappedBuf.duplicate(), opts)
+                }
+            } catch (_: OrtException) {
+                // Fall back to standard direct ByteBuffer session creation without zero-copy config entries.
+            }
+            return OrtSession.SessionOptions().use { opts ->
+                opts.setIntraOpNumThreads(2)
+                opts.setInterOpNumThreads(1)
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+                env.createSession(mappedBuf.duplicate(), opts)
+            }
+        }
+        val dup = mappedBuf.duplicate()
+        val bytes = ByteArray(dup.remaining())
+        dup.get(bytes)
+        return createOrtSessionFromBytes(env, bytes)
+    }
+
+    private fun createOrtSessionFromBytes(env: OrtEnvironment, modelBytes: ByteArray): OrtSession =
+        OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(2)
+            opts.setInterOpNumThreads(1)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT)
+            env.createSession(modelBytes, opts)
+        }
+
+    private fun loadModelAndCreateSession(
+        modelTrace: AiReloadProfilerHooks.ModelReadTrace?,
+        reloadTrace: AiReloadProfilerHooks.ReloadTrace?
+    ): LoadedModelSession {
+        val r0 = modelTrace?.nowNs() ?: 0L
+        val (mappedBuf, stream) = openMappedOrStreamModel()
+        if (mappedBuf != null) {
+            if (modelTrace != null) modelTrace.addReadNs(r0)
+            verifyMappedModelBuffer(
+                buf = mappedBuf,
+                verifySha256 = !isModelVerified || openMappedAsset == null,
+                modelTrace = modelTrace
+            )
+            reloadTrace?.markModelBytesRead()
+            val session = try {
+                createOrtSessionFromMapped(OrtEnvironment.getEnvironment(), mappedBuf)
+            } catch (t: Throwable) {
+                mappedBuf.limit()
+                throw t
+            }
+            reloadTrace?.markOrtSessionCreated()
+            return LoadedModelSession(session, mappedBuf)
+        }
+        val modelBytes = stream!!.use {
+            readVerifiedModelBytes(
+                it,
+                expectedModelSha256,
+                expectedModelSizeBytes,
+                MAX_MODEL_BYTES,
+                modelTrace
+            )
+        }
+        reloadTrace?.markModelBytesRead()
+        val session = createOrtSessionFromBytes(OrtEnvironment.getEnvironment(), modelBytes)
+        reloadTrace?.markOrtSessionCreated()
+        return LoadedModelSession(session, null)
     }
 
     /**
@@ -204,6 +410,8 @@ class PhishingDomainClassifier private constructor(
             }
             if (prev != null) {
                 runCatching { prev.session.close() }
+                // Keep mappedModelBuffer strongly reachable until after OrtSession.close() finishes.
+                prev.mappedModelBuffer?.limit()
             }
             val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
             offloadCount++
@@ -554,11 +762,25 @@ class PhishingDomainClassifier private constructor(
         const val INFRA_FEATURE_COUNT = InfraFeatureExtractor.INFRA_FEATURE_COUNT
         const val MAX_MODEL_BYTES = 16 * 1024 * 1024
         const val VPN_EXTREME_THRESHOLD = 0.76
-        private const val MODEL_READ_CHUNK_BYTES = 8192
+        private const val MODEL_READ_CHUNK_BYTES = 65_536
         private const val WARMUP_PROBE_DOMAIN = "wikipedia.org"
         private const val MAX_CACHE_ENTRIES = 4096
         private const val DGA_AUTO_BLOCK_THRESHOLD = 0.99
         private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
+
+        private val loadExecutor = ThreadPoolExecutor(
+            2,
+            2,
+            10L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+            ThreadFactory { runnable ->
+                Thread(runnable, "QALQON-AiLoadWorker").apply {
+                    isDaemon = true
+                    priority = Thread.NORM_PRIORITY
+                }
+            }
+        ).apply { allowCoreThreadTimeOut(true) }
 
         private val SEMANTIC_PHISHING_SIGNALS = setOf(
             SignalCode.BRAND_IMPERSONATION,
@@ -651,7 +873,44 @@ class PhishingDomainClassifier private constructor(
             } else {
                 maxBytes
             }
-            val out = ByteArrayOutputStream(expectedSizeBytes?.toInt() ?: 65_536)
+            if (expectedSizeBytes != null) {
+                val bytes = ByteArray(cap)
+                var total = 0
+                while (total < cap) {
+                    val r0 = modelTrace?.nowNs() ?: 0L
+                    val n = input.read(bytes, total, cap - total)
+                    if (modelTrace != null) modelTrace.addReadNs(r0)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                }
+                if (total < cap) {
+                    if (total <= 0) throw IllegalStateException("Model asset is empty")
+                    throw IllegalStateException("Model asset size mismatch: expected $expectedSizeBytes, got $total")
+                }
+                val probe = ByteArray(1)
+                while (true) {
+                    val r0 = modelTrace?.nowNs() ?: 0L
+                    val extra = input.read(probe)
+                    if (modelTrace != null) modelTrace.addReadNs(r0)
+                    if (extra < 0) break
+                    if (extra > 0) {
+                        throw IllegalStateException("Model asset exceeds size limit ($cap bytes)")
+                    }
+                }
+                val d0 = modelTrace?.nowNs() ?: 0L
+                val digest = MessageDigest.getInstance("SHA-256")
+                digest.update(bytes, 0, total)
+                val expectedDigest = ByteArray(32) { i ->
+                    normalizedSha.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+                if (!MessageDigest.isEqual(digest.digest(), expectedDigest)) {
+                    throw SecurityException("Model asset SHA-256 mismatch")
+                }
+                if (modelTrace != null) modelTrace.addShaNs(d0)
+                return bytes
+            }
+            val out = ByteArrayOutputStream(65_536)
             val dInit0 = modelTrace?.nowNs() ?: 0L
             val digest = MessageDigest.getInstance("SHA-256")
             if (modelTrace != null) modelTrace.addShaNs(dInit0)
@@ -676,9 +935,6 @@ class PhishingDomainClassifier private constructor(
             }
             if (total <= 0) {
                 throw IllegalStateException("Model asset is empty")
-            }
-            if (expectedSizeBytes != null && total.toLong() != expectedSizeBytes) {
-                throw IllegalStateException("Model asset size mismatch: expected $expectedSizeBytes, got $total")
             }
             val f0 = modelTrace?.nowNs() ?: 0L
             val expectedDigest = ByteArray(32) { i ->

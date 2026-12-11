@@ -19,6 +19,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.security.AppVerdictStore
+import uz.qalqon.app.security.InstallGuardService
 import uz.qalqon.app.security.ManualScanWorker
 import uz.qalqon.app.security.PauseControl
 import uz.qalqon.app.security.ProtectionStatus
@@ -30,8 +31,14 @@ import java.util.Date
 import java.util.Locale
 
 /** Home protection dashboard, shield state copy, and confirmation dialogs. */
-internal fun MainActivity.shieldStatus(): ProtectionStatus.State =
-    ProtectionStatus.inspect(this, guardLive(), grantAccess())
+internal fun MainActivity.shieldStatus(): ProtectionStatus.State {
+    val access = grantAccess()
+    return ProtectionStatus.inspect(
+        this,
+        Prefs.effective(this) && access && InstallGuardService.connected,
+        access
+    )
+}
 
 internal fun MainActivity.statusMessage(
     status: ProtectionStatus.State = shieldStatus()

@@ -1,7 +1,6 @@
 package uz.qalqon.app.ai
 
 import java.io.BufferedInputStream
-import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -12,30 +11,44 @@ import java.util.zip.GZIPInputStream
  * bounded decompression (mirroring CompactHashIndex without org.json or Android deps).
  */
 internal class ModelJsonReader(input: InputStream) {
-    private val reader = BufferedReader(InputStreamReader(input, Charsets.UTF_8), 8192)
-    private var pushed = -2
+    private val reader = InputStreamReader(input, Charsets.UTF_8)
+    private val buf = CharArray(16_384)
+    private var pos = 0
+    private var len = 0
+    private var eof = false
+    private val sb = StringBuilder(64)
 
-    private fun nextChar(): Int {
-        if (pushed != -2) {
-            val c = pushed
-            pushed = -2
-            return c
+    private fun ensureChars(): Boolean {
+        if (pos < len) return true
+        if (eof) return false
+        pos = 0
+        while (true) {
+            val n = reader.read(buf, 0, buf.size)
+            if (n < 0) {
+                len = 0
+                eof = true
+                return false
+            }
+            if (n > 0) {
+                len = n
+                return true
+            }
         }
-        return reader.read()
     }
 
-    private fun unreadChar(c: Int) {
-        if (c >= 0) pushed = c
+    private fun nextChar(): Int {
+        if (pos >= len && !ensureChars()) return -1
+        return buf[pos++].code
     }
 
     private fun skipWs(): Int {
         while (true) {
-            val c = nextChar()
-            if (c < 0) return -1
-            if (c != ' '.code && c != '\n'.code && c != '\r'.code && c != '\t'.code) {
-                unreadChar(c)
-                return c
+            if (pos >= len && !ensureChars()) return -1
+            val c = buf[pos]
+            if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+                return c.code
             }
+            pos++
         }
     }
 
@@ -50,13 +63,13 @@ internal class ModelJsonReader(input: InputStream) {
         if (c != expected.code) {
             throw IOException("Expected '$expected' but got '${if (c < 0) "EOF" else c.toChar().toString()}'")
         }
-        nextChar()
+        pos++
     }
 
     fun readObject(onField: (String) -> Unit) {
         expect('{')
         if (peek() == '}') {
-            nextChar()
+            pos++
             return
         }
         while (true) {
@@ -64,9 +77,9 @@ internal class ModelJsonReader(input: InputStream) {
             expect(':')
             onField(key)
             when (val sep = peek()) {
-                ',' -> nextChar()
+                ',' -> pos++
                 '}' -> {
-                    nextChar()
+                    pos++
                     return
                 }
                 else -> throw IOException("Expected ',' or '}' in object, got '$sep'")
@@ -77,15 +90,15 @@ internal class ModelJsonReader(input: InputStream) {
     fun readArray(onItem: () -> Unit) {
         expect('[')
         if (peek() == ']') {
-            nextChar()
+            pos++
             return
         }
         while (true) {
             onItem()
             when (val sep = peek()) {
-                ',' -> nextChar()
+                ',' -> pos++
                 ']' -> {
-                    nextChar()
+                    pos++
                     return
                 }
                 else -> throw IOException("Expected ',' or ']' in array, got '$sep'")
@@ -95,40 +108,66 @@ internal class ModelJsonReader(input: InputStream) {
 
     fun readString(): String {
         expect('"')
-        val sb = StringBuilder(24)
+        if (pos >= len && !ensureChars()) throw IOException("Unterminated JSON string")
+        val b = buf
+        val limit = len
+        var p = pos
+        while (p < limit) {
+            val ch = b[p]
+            if (ch == '"') {
+                val str = String(b, pos, p - pos)
+                pos = p + 1
+                return str
+            }
+            if (ch == '\\') break
+            p++
+        }
+        sb.setLength(0)
+        if (p > pos) {
+            sb.append(b, pos, p - pos)
+            pos = p
+        }
         while (true) {
-            val c = nextChar()
-            if (c < 0) throw IOException("Unterminated JSON string")
-            if (c == '"'.code) return sb.toString()
-            if (c == '\\'.code) {
-                val esc = nextChar()
-                if (esc < 0) throw IOException("Unterminated JSON escape")
-                when (esc.toChar()) {
-                    '"', '\\', '/' -> sb.append(esc.toChar())
-                    'b' -> sb.append('\b')
-                    'f' -> sb.append('\u000C')
-                    'n' -> sb.append('\n')
-                    'r' -> sb.append('\r')
-                    't' -> sb.append('\t')
-                    'u' -> {
-                        var code = 0
-                        repeat(4) {
-                            val h = nextChar()
-                            if (h < 0) throw IOException("Incomplete unicode escape")
-                            val nibble = when (h.toChar()) {
-                                in '0'..'9' -> h - '0'.code
-                                in 'a'..'f' -> h - 'a'.code + 10
-                                in 'A'..'F' -> h - 'A'.code + 10
-                                else -> throw IOException("Invalid hex in unicode escape")
-                            }
-                            code = (code shl 4) or nibble
+            if (pos >= len && !ensureChars()) throw IOException("Unterminated JSON string")
+            var q = pos
+            val lim = len
+            while (q < lim) {
+                val ch = b[q]
+                if (ch == '"' || ch == '\\') break
+                q++
+            }
+            if (q > pos) {
+                sb.append(b, pos, q - pos)
+                pos = q
+            }
+            if (pos >= len) continue
+            val c = b[pos++]
+            if (c == '"') return sb.toString()
+            val esc = nextChar()
+            if (esc < 0) throw IOException("Unterminated JSON escape")
+            when (esc.toChar()) {
+                '"', '\\', '/' -> sb.append(esc.toChar())
+                'b' -> sb.append('\b')
+                'f' -> sb.append('\u000C')
+                'n' -> sb.append('\n')
+                'r' -> sb.append('\r')
+                't' -> sb.append('\t')
+                'u' -> {
+                    var code = 0
+                    repeat(4) {
+                        val h = nextChar()
+                        if (h < 0) throw IOException("Incomplete unicode escape")
+                        val nibble = when (h.toChar()) {
+                            in '0'..'9' -> h - '0'.code
+                            in 'a'..'f' -> h - 'a'.code + 10
+                            in 'A'..'F' -> h - 'A'.code + 10
+                            else -> throw IOException("Invalid hex in unicode escape")
                         }
-                        sb.append(code.toChar())
+                        code = (code shl 4) or nibble
                     }
-                    else -> throw IOException("Invalid JSON escape '\\${esc.toChar()}'")
+                    sb.append(code.toChar())
                 }
-            } else {
-                sb.append(c.toChar())
+                else -> throw IOException("Invalid JSON escape '\\${esc.toChar()}'")
             }
         }
     }
@@ -136,16 +175,43 @@ internal class ModelJsonReader(input: InputStream) {
     private fun readNumberToken(): String {
         val c0 = skipWs()
         if (c0 < 0) throw IOException("Unexpected EOF reading number")
-        val sb = StringBuilder(16)
-        while (true) {
-            val c = nextChar()
-            if (c < 0) break
-            val ch = c.toChar()
+        val b = buf
+        var p = pos
+        val limit = len
+        while (p < limit) {
+            val ch = b[p]
             if (ch in '0'..'9' || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
-                sb.append(ch)
+                p++
             } else {
-                unreadChar(c)
-                break
+                if (p == pos) throw IOException("Expected number token")
+                val str = String(b, pos, p - pos)
+                pos = p
+                return str
+            }
+        }
+        sb.setLength(0)
+        if (p > pos) {
+            sb.append(b, pos, p - pos)
+            pos = p
+        }
+        while (true) {
+            if (pos >= len && !ensureChars()) break
+            var q = pos
+            val lim = len
+            while (q < lim) {
+                val ch = b[q]
+                if (ch in '0'..'9' || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
+                    q++
+                } else {
+                    if (q > pos) sb.append(b, pos, q - pos)
+                    pos = q
+                    if (sb.isEmpty()) throw IOException("Expected number token")
+                    return sb.toString()
+                }
+            }
+            if (q > pos) {
+                sb.append(b, pos, q - pos)
+                pos = q
             }
         }
         if (sb.isEmpty()) throw IOException("Expected number token")
@@ -197,7 +263,7 @@ internal class ModelJsonReader(input: InputStream) {
     }
 
     companion object {
-        private const val CHUNK_BYTES = 8192
+        private const val CHUNK_BYTES = 32_768
 
         fun openAutoDecompress(raw: InputStream, maxBytes: Long = 16L * 1024L * 1024L): InputStream {
             val buffered = if (raw is BufferedInputStream) raw else BufferedInputStream(raw, CHUNK_BYTES)

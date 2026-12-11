@@ -2,7 +2,10 @@ package uz.qalqon.app.security
 
 import android.accessibilityservice.AccessibilityService
 import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.content.pm.Signature
@@ -13,6 +16,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import uz.qalqon.app.ai.AiPhishingStore
 import uz.qalqon.app.ai.RiskVerdict
 import uz.qalqon.app.ai.SensitivityProfile
@@ -118,13 +122,36 @@ class InstallGuardService : AccessibilityService() {
         val certDigests: Set<String>
     )
 
+    private data class PrefsSnapshot(
+        val accepted: Boolean = false,
+        val enabled: Boolean = true,
+        val strict: Boolean = true,
+        val pauseUntil: Long = 0L,
+        val vpnAllowed: Boolean = false,
+        val vpnExcludedApps: Set<String> = emptySet(),
+        val aiEnabled: Boolean = true,
+        val aiProfile: String = "balanced"
+    )
+
     private var packageReceiver: BroadcastReceiver? = null
+    private var stateReceiver: BroadcastReceiver? = null
+    private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
+    @Volatile private var prefsSnapshot = PrefsSnapshot()
     @Volatile private var resolvedSnapshot: ResolvedInstallerSnapshot? = null
     private val verifiedInstallerCache = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var cachedVerifiedInstallers: Set<String> = emptySet()
+    @Volatile private var cachedInstalledBrowsers: Set<String> = emptySet()
+    @Volatile private var scopeTargetsResolved: Boolean = false
+    private var lastAppliedScope: AccessibilityScopePolicy.Scope? = null
     private val dismissTracker = DismissTracker()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var suppressNoticeDismissCallback = false
     private val recheckRunnable = Runnable { inspectActiveWindow(isRecheck = true) }
+    private val inFlightScopeRestoreRunnable = Runnable { applyAccessibilityScope() }
+    private val pauseExpiryRunnable = Runnable {
+        refreshPrefsSnapshot()
+        applyAccessibilityScope()
+    }
     private val bgExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "QALQON-GuardLog").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
     }
@@ -133,6 +160,15 @@ class InstallGuardService : AccessibilityService() {
     }
     private val browserDecisionCache = BrowserUrlPolicy.DecisionCache()
     private val browserEvalSeq = AtomicLong(0L)
+    private val browserContentThrottle = AccessibilityScopePolicy.BrowserContentThrottle()
+    private var pendingBrowserEvalRunnable: Runnable? = null
+    private var lastObsPkg: String? = null
+    private var lastObsViewId: String? = null
+    private var lastObsRawText: String? = null
+    private var lastObsVisible: Boolean = false
+    private var lastObsFocused: Boolean = false
+    private var lastObsHint: Boolean = false
+    private var lastObsResult: BrowserUrlPolicy.UrlBarObservation? = null
     @Volatile private var lastBrowserPkg: String = ""
     @Volatile private var lastBrowserHost: String = ""
     private val leaveSuppressor = BrowserUrlPolicy.LeaveSuppressor()
@@ -142,14 +178,210 @@ class InstallGuardService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         connected = true
+        lastAppliedScope = null
+        scopeTargetsResolved = false
         resolvedSnapshot = null
         verifiedInstallerCache.clear()
+        cachedVerifiedInstallers = emptySet()
+        cachedInstalledBrowsers = emptySet()
         cancelPendingRecheck()
+        cancelInFlightScopeRestore()
+        cancelPauseExpiryCheck()
         dismissTracker.reset()
         resetBrowserGuardState(clearDismissedHosts = true)
-        if (packageReceiver == null) packageReceiver = PackageMonitor.registerDynamic(this)
+        refreshPrefsSnapshot()
+        registerPrefsListener()
+        registerStateReceiver()
+        if (packageReceiver == null) {
+            packageReceiver = PackageMonitor.registerDynamic(this) {
+                resolvedSnapshot = null
+                verifiedInstallerCache.clear()
+                syncAccessibilityScopeAsync(forceRefreshPackages = true)
+            }
+        }
+        schedulePauseExpiryCheckIfNeeded()
+        val snap = prefsSnapshot
+        if (!snap.accepted || !snap.enabled || System.currentTimeMillis() < snap.pauseUntil) {
+            applyAccessibilityScope()
+        }
+        syncAccessibilityScopeAsync(forceRefreshPackages = true)
         runAsync { DebugLog.info(this, "InstallerGuard", "Accessibility installer guard connected") }
         ProtectionStatus.stateChanged(this)
+    }
+
+    private fun readPrefsSnapshot(prefs: SharedPreferences): PrefsSnapshot = PrefsSnapshot(
+        accepted = prefs.getBoolean("accepted", false) && prefs.getInt("legal_version", 0) >= 5,
+        enabled = prefs.getBoolean("enabled", true),
+        strict = prefs.getBoolean("strict", true),
+        pauseUntil = prefs.getLong("pause_until", 0L),
+        vpnAllowed = prefs.getBoolean("vpn_allowed", false),
+        vpnExcludedApps = Prefs.readVpnExcludedApps(prefs),
+        aiEnabled = Prefs.readAiPhishingProtection(prefs),
+        aiProfile = prefs.getString("ai_sensitivity_profile", "balanced") ?: "balanced"
+    )
+
+    private fun refreshPrefsSnapshot() {
+        val prefs = getSharedPreferences("qalqon_preferences", Context.MODE_PRIVATE)
+        prefsSnapshot = readPrefsSnapshot(prefs)
+    }
+
+    private fun registerPrefsListener() {
+        val prefs = getSharedPreferences("qalqon_preferences", Context.MODE_PRIVATE)
+        prefsListener?.let { prefs.unregisterOnSharedPreferenceChangeListener(it) }
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { shared, _ ->
+            prefsSnapshot = readPrefsSnapshot(shared)
+            schedulePauseExpiryCheckIfNeeded()
+            val snap = prefsSnapshot
+            val paused = System.currentTimeMillis() < snap.pauseUntil
+            if (!snap.accepted || !snap.enabled || paused) {
+                hideNoticeSilently()
+                cancelPendingRecheck()
+                resetBrowserGuardState()
+            } else if (!snap.vpnAllowed) {
+                resetBrowserGuardState()
+            }
+            syncAccessibilityScopeAsync(forceRefreshPackages = false)
+        }
+        prefsListener = listener
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    private fun registerStateReceiver() {
+        unregisterStateReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                refreshPrefsSnapshot()
+                schedulePauseExpiryCheckIfNeeded()
+                val snap = prefsSnapshot
+                val paused = System.currentTimeMillis() < snap.pauseUntil
+                if (!snap.accepted || !snap.enabled || paused) {
+                    hideNoticeSilently()
+                    cancelPendingRecheck()
+                    resetBrowserGuardState()
+                } else if (!snap.vpnAllowed || !Quad9VpnService.isRunning) {
+                    resetBrowserGuardState()
+                }
+                syncAccessibilityScopeAsync(forceRefreshPackages = false)
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Quad9VpnService.ACTION_STATE_CHANGED)
+            addAction(ProtectionStatus.ACTION_GUARD_CHANGED)
+        }
+        runCatching {
+            ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            stateReceiver = receiver
+        }
+    }
+
+    private fun unregisterStateReceiver() {
+        stateReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        stateReceiver = null
+    }
+
+    private fun cancelPauseExpiryCheck() {
+        mainHandler.removeCallbacks(pauseExpiryRunnable)
+    }
+
+    private fun schedulePauseExpiryCheckIfNeeded() {
+        cancelPauseExpiryCheck()
+        val remaining = prefsSnapshot.pauseUntil - System.currentTimeMillis()
+        if (remaining > 0L) {
+            mainHandler.postDelayed(pauseExpiryRunnable, remaining + 250L)
+        }
+    }
+
+    private fun cancelInFlightScopeRestore() {
+        mainHandler.removeCallbacks(inFlightScopeRestoreRunnable)
+    }
+
+    private fun isOverlayOrDismissActive(): Boolean =
+        notice.isShowing() ||
+            browserNotice.isShowing() ||
+            dismissTracker.hasInFlightDismiss(SystemClock.elapsedRealtime())
+
+    private fun refreshScopeTargetsOffMainThread() {
+        val snapshot = currentInstallerSnapshot()
+        val installerCandidates = LinkedHashSet<String>(
+            snapshot.packages.size + SystemInstallerPolicy.knownSystemInstallerPackages.size
+        )
+        installerCandidates.addAll(snapshot.packages)
+        installerCandidates.addAll(SystemInstallerPolicy.knownSystemInstallerPackages)
+        val verified = LinkedHashSet<String>()
+        for (pkg in installerCandidates) {
+            if (isVerifiedSystemInstaller(pkg)) verified.add(pkg)
+        }
+        val pm = packageManager
+        val browsers = LinkedHashSet<String>()
+        for (pkg in BrowserUrlPolicy.supportedBrowsers()) {
+            val installed = runCatching {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getApplicationInfo(pkg, 0)
+                }
+                true
+            }.getOrDefault(false)
+            if (installed) browsers.add(pkg)
+        }
+        cachedVerifiedInstallers = verified
+        cachedInstalledBrowsers = browsers
+        scopeTargetsResolved = true
+    }
+
+    private fun syncAccessibilityScopeAsync(forceRefreshPackages: Boolean) {
+        if (!connected) return
+        if (!forceRefreshPackages && scopeTargetsResolved) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                applyAccessibilityScope()
+            } else {
+                mainHandler.post { applyAccessibilityScope() }
+            }
+            return
+        }
+        runAsync {
+            if (!connected) return@runAsync
+            refreshScopeTargetsOffMainThread()
+            mainHandler.post { applyAccessibilityScope() }
+        }
+    }
+
+    private fun applyAccessibilityScope() {
+        if (!connected) return
+        val snap = prefsSnapshot
+        val paused = System.currentTimeMillis() < snap.pauseUntil
+        if (!scopeTargetsResolved && snap.accepted && snap.enabled && !paused) {
+            return
+        }
+        val webActive = snap.vpnAllowed && Quad9VpnService.isRunning
+        val activeBrowsers = if (snap.vpnExcludedApps.isEmpty()) {
+            cachedInstalledBrowsers
+        } else {
+            cachedInstalledBrowsers.filterNotTo(LinkedHashSet()) { it in snap.vpnExcludedApps }
+        }
+        val nextScope = AccessibilityScopePolicy.resolveScope(
+            accepted = snap.accepted,
+            guardEnabled = snap.enabled,
+            paused = paused,
+            webProtectionActive = webActive,
+            verifiedInstallers = cachedVerifiedInstallers,
+            installedActiveBrowsers = activeBrowsers,
+            selfPackage = packageName,
+            overlayOrDismissActive = isOverlayOrDismissActive()
+        )
+        if (nextScope == lastAppliedScope) return
+        val info = serviceInfo ?: return
+        info.eventTypes = nextScope.eventTypes
+        info.packageNames = nextScope.packageNames?.toTypedArray()
+        runCatching {
+            setServiceInfo(info)
+            lastAppliedScope = nextScope
+        }.onFailure { err ->
+            DebugLog.error(this, "InstallerGuard", "Failed updating accessibility scope", err)
+        }
     }
 
     private val notice by lazy { BlockNotice(this) { onNoticeDismissed() } }
@@ -182,12 +414,59 @@ class InstallGuardService : AccessibilityService() {
             if (observation is BrowserUrlPolicy.UrlBarObservation.NonWebPage) {
                 leaveSuppressor.onBrowserObservation(sourcePkg, observation)
                 browserNotice.hide()
+                applyAccessibilityScope()
                 lastBrowserPkg = sourcePkg
                 lastBrowserHost = ""
             }
         }
         pendingBrowserHideRunnable = runnable
         mainHandler.postDelayed(runnable, 250L)
+    }
+
+    private fun cancelPendingBrowserEval() {
+        pendingBrowserEvalRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingBrowserEvalRunnable = null
+    }
+
+    private fun scheduleTrailingBrowserEval(
+        sourcePkg: String,
+        eventType: Int,
+        className: String,
+        delayMs: Long
+    ) {
+        cancelPendingBrowserEval()
+        val runnable = Runnable {
+            pendingBrowserEvalRunnable = null
+            if (!connected) return@Runnable
+            val snap = prefsSnapshot
+            val paused = System.currentTimeMillis() < snap.pauseUntil
+            if (!BrowserUrlPolicy.isBrowserGuardActive(
+                    accepted = snap.accepted,
+                    guardEnabled = snap.enabled,
+                    paused = paused,
+                    webProtectionEnabled = snap.vpnAllowed,
+                    vpnRunning = Quad9VpnService.isRunning,
+                    excludedApp = sourcePkg in snap.vpnExcludedApps
+                )
+            ) {
+                resetBrowserGuardState()
+                return@Runnable
+            }
+            browserContentThrottle.onTrailingFired(SystemClock.elapsedRealtime())
+            handleBrowserWindow(sourcePkg, eventType, className)
+        }
+        pendingBrowserEvalRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(1L))
+    }
+
+    private fun clearUrlBarMemo() {
+        lastObsPkg = null
+        lastObsViewId = null
+        lastObsRawText = null
+        lastObsVisible = false
+        lastObsFocused = false
+        lastObsHint = false
+        lastObsResult = null
     }
 
     private fun cancelLeaveFallback() {
@@ -197,6 +476,9 @@ class InstallGuardService : AccessibilityService() {
 
     private fun resetBrowserGuardState(clearDismissedHosts: Boolean = false) {
         browserEvalSeq.incrementAndGet()
+        browserContentThrottle.reset()
+        cancelPendingBrowserEval()
+        clearUrlBarMemo()
         lastBrowserPkg = ""
         lastBrowserHost = ""
         cancelPendingBrowserHide()
@@ -204,7 +486,9 @@ class InstallGuardService : AccessibilityService() {
         if (clearDismissedHosts) {
             leaveSuppressor.clear()
         }
+        val wasShowing = browserNotice.isShowing()
         browserNotice.hide()
+        if (wasShowing) applyAccessibilityScope()
     }
 
     private fun cancelPendingRecheck() {
@@ -225,20 +509,24 @@ class InstallGuardService : AccessibilityService() {
             notice.hide()
         } finally {
             suppressNoticeDismissCallback = false
+            applyAccessibilityScope()
         }
     }
 
     private fun onNoticeDismissed() {
         if (!connected || suppressNoticeDismissCallback) return
         dismissTracker.onNoticeDismissed()
+        cancelInFlightScopeRestore()
         cancelPendingRecheck()
+        applyAccessibilityScope()
         mainHandler.post {
             if (connected) inspectActiveWindow(isRecheck = false)
         }
     }
 
     private fun inspectActiveWindow(isRecheck: Boolean) {
-        if (!connected || !Prefs.accepted(this) || !Prefs.enabled(this) || Prefs.isPaused(this)) return
+        val snap = prefsSnapshot
+        if (!connected || !snap.accepted || !snap.enabled || System.currentTimeMillis() < snap.pauseUntil) return
         val activeRoot = rootInActiveWindow ?: return
         try {
             val rootPkg = activeRoot.packageName?.toString().orEmpty()
@@ -250,7 +538,9 @@ class InstallGuardService : AccessibilityService() {
             if (!isVerifiedSystemInstaller(rootPkg)) {
                 if (rootPkg.isNotEmpty() && rootPkg != packageName) {
                     dismissTracker.onNonInstallerActive()
+                    cancelInFlightScopeRestore()
                     cancelPendingRecheck()
+                    applyAccessibilityScope()
                 }
                 return
             }
@@ -436,8 +726,9 @@ class InstallGuardService : AccessibilityService() {
                         return
                     }
                     if (activeRoot != null && source.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+                        val snap = prefsSnapshot
                         if (isVerifiedSystemInstaller(rootPkg) &&
-                            Prefs.accepted(this) && Prefs.enabled(this) && !Prefs.isPaused(this)
+                            snap.accepted && snap.enabled && System.currentTimeMillis() >= snap.pauseUntil
                         ) {
                             assessAndHandleWindow(
                                 window = activeRoot,
@@ -450,7 +741,9 @@ class InstallGuardService : AccessibilityService() {
                             return
                         } else if (rootPkg.isNotEmpty() && rootPkg != packageName) {
                             dismissTracker.onNonInstallerActive()
+                            cancelInFlightScopeRestore()
                             cancelPendingRecheck()
+                            applyAccessibilityScope()
                         }
                     }
                 } finally {
@@ -463,21 +756,37 @@ class InstallGuardService : AccessibilityService() {
 
         // Supported browser FUSION-3 operating zone (main domain only; no disk writes or network calls).
         if (BrowserUrlPolicy.isSupportedBrowser(sourcePkg)) {
+            val hadDismissState = dismissTracker.hasInFlightDismiss(SystemClock.elapsedRealtime())
             dismissTracker.onNonInstallerActive()
+            cancelInFlightScopeRestore()
             cancelPendingRecheck()
+            if (hadDismissState) applyAccessibilityScope()
+            val snap = prefsSnapshot
+            val paused = System.currentTimeMillis() < snap.pauseUntil
             if (!BrowserUrlPolicy.isBrowserGuardActive(
-                    accepted = Prefs.accepted(this),
-                    guardEnabled = Prefs.enabled(this),
-                    paused = Prefs.isPaused(this),
-                    webProtectionEnabled = Prefs.vpnAllowed(this),
+                    accepted = snap.accepted,
+                    guardEnabled = snap.enabled,
+                    paused = paused,
+                    webProtectionEnabled = snap.vpnAllowed,
                     vpnRunning = Quad9VpnService.isRunning,
-                    excludedApp = sourcePkg in Prefs.vpnExcludedApps(this)
+                    excludedApp = sourcePkg in snap.vpnExcludedApps
                 )
             ) {
                 resetBrowserGuardState()
                 return
             }
-            handleBrowserWindow(sourcePkg, source.eventType, className)
+            val isStateChange = source.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            val decision = browserContentThrottle.onEvent(isStateChange, SystemClock.elapsedRealtime())
+            when (decision.action) {
+                AccessibilityScopePolicy.BrowserContentThrottle.Action.RUN_NOW -> {
+                    cancelPendingBrowserEval()
+                    handleBrowserWindow(sourcePkg, source.eventType, className)
+                }
+                AccessibilityScopePolicy.BrowserContentThrottle.Action.SCHEDULE_TRAILING -> {
+                    scheduleTrailingBrowserEval(sourcePkg, source.eventType, className, decision.delayMs)
+                }
+                AccessibilityScopePolicy.BrowserContentThrottle.Action.ALREADY_SCHEDULED -> Unit
+            }
             return
         }
 
@@ -498,7 +807,9 @@ class InstallGuardService : AccessibilityService() {
                     val activePkg = activeRoot?.packageName?.toString().orEmpty()
                     if (activePkg.isNotEmpty() && activePkg != packageName && !isVerifiedSystemInstaller(activePkg)) {
                         dismissTracker.onNonInstallerActive()
+                        cancelInFlightScopeRestore()
                         cancelPendingRecheck()
+                        applyAccessibilityScope()
                     }
                 } finally {
                     @Suppress("DEPRECATION")
@@ -509,7 +820,8 @@ class InstallGuardService : AccessibilityService() {
         }
         // Pause must disable the installer screen guard as well. This is an
         // Accessibility best-effort guard, not an OS-level installation veto.
-        if (!Prefs.accepted(this) || !Prefs.enabled(this) || Prefs.isPaused(this)) return
+        val snap = prefsSnapshot
+        if (!snap.accepted || !snap.enabled || System.currentTimeMillis() < snap.pauseUntil) return
         if (InstallerScreenPolicy.isUninstallScreen(className) ||
             InstallerScreenPolicy.isPermissionDialog(className)
         ) return
@@ -557,7 +869,9 @@ class InstallGuardService : AccessibilityService() {
         if (winPkg.isNotEmpty() && !isVerifiedSystemInstaller(winPkg)) {
             if (fromActiveWindow && winPkg != packageName) {
                 dismissTracker.onNonInstallerActive()
+                cancelInFlightScopeRestore()
                 cancelPendingRecheck()
+                applyAccessibilityScope()
             }
             return
         }
@@ -576,7 +890,7 @@ class InstallGuardService : AccessibilityService() {
         val assessed = InstallerScreenPolicy.assessScreen(
             allVisibleText = buffer.toString(),
             buttonTexts = buttonTexts,
-            strict = Prefs.strict(this),
+            strict = prefsSnapshot.strict,
             activityClass = className,
             viewIds = viewIds,
             buttonViewIds = buttonViewIds,
@@ -616,6 +930,8 @@ class InstallGuardService : AccessibilityService() {
             windowId = windowId,
             fromRecheck = isRecheck
         )
+        cancelInFlightScopeRestore()
+        mainHandler.postDelayed(inFlightScopeRestoreRunnable, DISMISS_IN_FLIGHT_MS + 50L)
         scheduleRecheck(RECHECK_DELAY_MS)
         if (!alreadyNotified) {
             val reason = if (definiteWarning) "The system installer displayed a danger warning." else
@@ -642,6 +958,7 @@ class InstallGuardService : AccessibilityService() {
                     noteBody, Notifier.THREAT_ID, destination = "history")
             }
         }
+        applyAccessibilityScope()
     }
 
     private fun isActionButtonNode(node: AccessibilityNodeInfo, viewId: String): Boolean {
@@ -765,16 +1082,20 @@ class InstallGuardService : AccessibilityService() {
         lastBrowserPkg = sourcePkg
         lastBrowserHost = host
 
-        val profile = SensitivityProfile.fromKey(Prefs.aiSensitivityProfile(this))
-        val quad9Enabled = Quad9VpnService.isRunning && Prefs.vpnAllowed(this)
-        val aiEnabled = Prefs.aiPhishingProtection(this)
+        val snap = prefsSnapshot
+        val profile = SensitivityProfile.fromKey(snap.aiProfile)
+        val quad9Enabled = Quad9VpnService.isRunning && snap.vpnAllowed
+        val aiEnabled = snap.aiEnabled
 
         // Fast path on cache hit without thread hop.
         browserDecisionCache.get(host, profile.key, quad9Enabled, aiEnabled)?.let { cached ->
             if (cached.shouldWarn) {
-                browserNotice.show(sourcePkg, host, cached.reason)
+                if (browserNotice.show(sourcePkg, host, cached.reason)) {
+                    applyAccessibilityScope()
+                }
             } else if (browserNotice.isShowing()) {
                 browserNotice.hide()
+                applyAccessibilityScope()
             }
             return
         }
@@ -783,7 +1104,8 @@ class InstallGuardService : AccessibilityService() {
         val appCtx = applicationContext
         runCatching {
             browserEvalExecutor.execute {
-                if (!Prefs.vpnAllowed(appCtx) || !Quad9VpnService.isRunning || Prefs.isPaused(appCtx)) {
+                val workerSnap = prefsSnapshot
+                if (!workerSnap.vpnAllowed || !Quad9VpnService.isRunning || System.currentTimeMillis() < workerSnap.pauseUntil) {
                     return@execute
                 }
                 val result = runCatching {
@@ -811,8 +1133,9 @@ class InstallGuardService : AccessibilityService() {
 
                 mainHandler.post {
                     if (!connected || ticket != browserEvalSeq.get()) return@post
-                    if (!Prefs.accepted(appCtx) || !Prefs.enabled(appCtx) || Prefs.isPaused(appCtx) ||
-                        !Prefs.vpnAllowed(appCtx) || !Quad9VpnService.isRunning
+                    val postSnap = prefsSnapshot
+                    if (!postSnap.accepted || !postSnap.enabled || System.currentTimeMillis() < postSnap.pauseUntil ||
+                        !postSnap.vpnAllowed || !Quad9VpnService.isRunning
                     ) {
                         resetBrowserGuardState()
                         return@post
@@ -820,13 +1143,16 @@ class InstallGuardService : AccessibilityService() {
                     if (!result.shouldWarn) {
                         if (browserNotice.isShowing() && lastBrowserHost == result.host) {
                             browserNotice.hide()
+                            applyAccessibilityScope()
                         }
                         return@post
                     }
                     if (leaveSuppressor.isSuppressed(sourcePkg, result.host)) return@post
                     val currentPkg = currentActivePackageName()
                     if (currentPkg == sourcePkg) {
-                        browserNotice.show(sourcePkg, result.host, result.reason)
+                        if (browserNotice.show(sourcePkg, result.host, result.reason)) {
+                            applyAccessibilityScope()
+                        }
                     }
                 }
             }
@@ -841,12 +1167,38 @@ class InstallGuardService : AccessibilityService() {
             for (node in nodes) {
                 try {
                     if (matched == null) {
-                        when (val obs = BrowserUrlPolicy.classifyUrlBarText(
-                            node.text?.toString(),
-                            nodeVisible = node.isVisibleToUser,
-                            nodeFocused = node.isFocused,
-                            showingHintText = node.isShowingHintText
-                        )) {
+                        val rawText = node.text?.toString()
+                        val vis = node.isVisibleToUser
+                        val foc = node.isFocused
+                        val hint = node.isShowingHintText
+                        val obs = if (lastObsResult != null &&
+                            lastObsPkg == browserPkg &&
+                            lastObsViewId == viewId &&
+                            lastObsRawText == rawText &&
+                            lastObsVisible == vis &&
+                            lastObsFocused == foc &&
+                            lastObsHint == hint
+                        ) {
+                            lastObsResult!!
+                        } else {
+                            BrowserUrlPolicy.classifyUrlBarText(
+                                rawText,
+                                nodeVisible = vis,
+                                nodeFocused = foc,
+                                showingHintText = hint
+                            ).also { computed ->
+                                if (computed !is BrowserUrlPolicy.UrlBarObservation.Unavailable) {
+                                    lastObsPkg = browserPkg
+                                    lastObsViewId = viewId
+                                    lastObsRawText = rawText
+                                    lastObsVisible = vis
+                                    lastObsFocused = foc
+                                    lastObsHint = hint
+                                    lastObsResult = computed
+                                }
+                            }
+                        }
+                        when (obs) {
                             is BrowserUrlPolicy.UrlBarObservation.Host -> matched = obs
                             BrowserUrlPolicy.UrlBarObservation.NonWebPage -> sawNonWebPage = true
                             BrowserUrlPolicy.UrlBarObservation.Unavailable -> Unit
@@ -879,8 +1231,13 @@ class InstallGuardService : AccessibilityService() {
     private fun onBrowserLeaveSite(browserPkg: String, domain: String) {
         val targetPkg = browserPkg.ifBlank { lastBrowserPkg.ifBlank { currentActivePackageName() } }
         cancelPendingBrowserHide()
+        cancelPendingBrowserEval()
+        browserContentThrottle.reset()
+        clearUrlBarMemo()
         leaveSuppressor.recordLeave(targetPkg, domain)
+        val wasShowing = browserNotice.isShowing()
         browserNotice.hide()
+        if (wasShowing) applyAccessibilityScope()
         DomainSessionPolicy.blockDomain(domain)
         browserDecisionCache.evict(domain)
         lastBrowserHost = ""
@@ -914,16 +1271,30 @@ class InstallGuardService : AccessibilityService() {
 
     override fun onInterrupt() {
         cancelPendingRecheck()
+        cancelInFlightScopeRestore()
+        cancelPauseExpiryCheck()
         dismissTracker.reset()
         hideNoticeSilently()
         resetBrowserGuardState(clearDismissedHosts = true)
     }
 
     override fun onDestroy() {
+        prefsListener?.let { listener ->
+            runCatching {
+                getSharedPreferences("qalqon_preferences", Context.MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(listener)
+            }
+        }
+        prefsListener = null
+        unregisterStateReceiver()
         PackageMonitor.unregisterDynamic(this, packageReceiver)
         packageReceiver = null
         resolvedSnapshot = null
         verifiedInstallerCache.clear()
+        cachedVerifiedInstallers = emptySet()
+        cachedInstalledBrowsers = emptySet()
+        scopeTargetsResolved = false
+        lastAppliedScope = null
         mainHandler.removeCallbacksAndMessages(null)
         dismissTracker.reset()
         resetBrowserGuardState(clearDismissedHosts = true)

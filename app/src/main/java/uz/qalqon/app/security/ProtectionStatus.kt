@@ -204,9 +204,11 @@ object ProtectionStatus {
         val installed = installedPackageSet(appCtx)
         if (installed != null) {
             val stalePkgs = AppVerdictStore.load(appCtx).map { it.pkg }.filter { it !in installed }
-            for (pkg in stalePkgs) {
-                runCatching { AppVerdictStore.remove(appCtx, pkg) }
-                runCatching { ManualScanWorker.removeIssue(appCtx, pkg) }
+            if (stalePkgs.isNotEmpty()) {
+                runCatching { AppVerdictStore.removeAll(appCtx, stalePkgs) }
+                for (pkg in stalePkgs) {
+                    runCatching { ManualScanWorker.removeIssue(appCtx, pkg) }
+                }
             }
         }
         val p = prefs(appCtx)

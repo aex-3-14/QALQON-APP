@@ -27,7 +27,7 @@ android {
         }
     }
     androidResources {
-        noCompress += listOf("gz", "bin")
+        noCompress += listOf("gz", "bin", "ort")
     }
     signingConfigs {
         if (hasReleaseSigning) {

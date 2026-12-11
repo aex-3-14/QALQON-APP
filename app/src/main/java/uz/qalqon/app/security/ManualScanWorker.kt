@@ -44,6 +44,9 @@ class ManualScanWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, par
         private const val NOTIFICATION_ID = 746
         // Invalidate previous manual results that could contain older heuristic alerts.
         private const val REPORT_POLICY = "official-stores-verified-v2"
+        @Volatile private var cachedResultId: String? = null
+        @Volatile private var cachedResultRaw: String? = null
+        @Volatile private var cachedResultSummary: DeviceScanner.Summary? = null
         private fun prefs(c: Context) = c.getSharedPreferences("manual_scan", Context.MODE_PRIVATE)
         @Synchronized fun start(c: Context, fileOnly: Boolean = false,
                                 detailed: Boolean = false, systemOnly: Boolean = false): String {
@@ -96,23 +99,35 @@ class ManualScanWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, par
             else -> "SCAN_PARTIAL"
         }
         fun loadResult(c: Context, id: String): DeviceScanner.Summary? {
-            return try {
-                val o = JSONObject(prefs(c).getString("result", "") ?: "")
-                if (o.optString("id") != id || o.optString("policy") != REPORT_POLICY) return null
-                val array = o.optJSONArray("issues") ?: JSONArray()
-                val issues = (0 until array.length()).mapNotNull { array.optJSONObject(it) }.map {
-                    DeviceScanner.Issue(it.getString("label"), Verdict.valueOf(it.getString("verdict")), it.getString("reason"))
+            if (id.isBlank()) return null
+            val raw = prefs(c).getString("result", null) ?: return null
+            val prevRaw = cachedResultRaw
+            if (id == cachedResultId && (raw === prevRaw || raw == prevRaw)) {
+                return cachedResultSummary
+            }
+            val parsed = try {
+                val o = JSONObject(raw)
+                if (o.optString("id") != id || o.optString("policy") != REPORT_POLICY) null
+                else {
+                    val array = o.optJSONArray("issues") ?: JSONArray()
+                    val issues = (0 until array.length()).mapNotNull { array.optJSONObject(it) }.map {
+                        DeviceScanner.Issue(it.getString("label"), Verdict.valueOf(it.getString("verdict")), it.getString("reason"))
+                    }
+                    DeviceScanner.Summary(o.getInt("installed"), o.getInt("files"), o.getInt("warnings"),
+                        o.getInt("unknown"), o.getInt("skipped"), o.getBoolean("shared"),
+                        o.getBoolean("cancelled"), issues,
+                        o.optInt("malicious", issues.count { it.verdict == Verdict.MALICIOUS }),
+                        o.optInt("suspicious", issues.count { it.verdict == Verdict.SUSPICIOUS }),
+                        o.optInt("partial"), o.optInt("not_analyzed"), o.optBoolean("remaining"),
+                        runCatching { ScanCoverage.valueOf(o.optString("coverage", "PARTIAL")) }
+                            .getOrDefault(ScanCoverage.PARTIAL), o.optInt("unverified_sources"),
+                        o.optString("mode", MODE_NORMAL), o.optInt("high_risk"))
                 }
-                DeviceScanner.Summary(o.getInt("installed"), o.getInt("files"), o.getInt("warnings"),
-                    o.getInt("unknown"), o.getInt("skipped"), o.getBoolean("shared"),
-                    o.getBoolean("cancelled"), issues,
-                    o.optInt("malicious", issues.count { it.verdict == Verdict.MALICIOUS }),
-                    o.optInt("suspicious", issues.count { it.verdict == Verdict.SUSPICIOUS }),
-                    o.optInt("partial"), o.optInt("not_analyzed"), o.optBoolean("remaining"),
-                    runCatching { ScanCoverage.valueOf(o.optString("coverage", "PARTIAL")) }
-                        .getOrDefault(ScanCoverage.PARTIAL), o.optInt("unverified_sources"),
-                    o.optString("mode", MODE_NORMAL), o.optInt("high_risk"))
             } catch (_: Exception) { null }
+            cachedResultId = id
+            cachedResultRaw = raw
+            cachedResultSummary = parsed
+            return parsed
         }
         @Synchronized fun removeIssue(c: Context, label: String): DeviceScanner.Summary? {
             val id = activeId(c)

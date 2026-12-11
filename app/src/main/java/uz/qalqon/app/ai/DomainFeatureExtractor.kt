@@ -179,7 +179,7 @@ internal class DomainFeatureExtractor(
 
         companion object {
             fun load(input: InputStream): TokenPriorTable {
-                val table = HashMap<String, Float>(32_768)
+                val table = HashMap<String, Float>(65_536)
                 ModelJsonReader.openAutoDecompress(input).use { stream ->
                     val reader = ModelJsonReader(stream)
                     reader.readObject { key ->

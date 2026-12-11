@@ -51,7 +51,10 @@ object PackageMonitor {
         pm.getApplicationLabel(info).toString().take(90).ifBlank { pkg }
     }.getOrDefault(pkg)
 
-    fun registerDynamic(context: Context): BroadcastReceiver? {
+    fun registerDynamic(
+        context: Context,
+        onPackageChanged: ((String) -> Unit)? = null
+    ): BroadcastReceiver? {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context, intent: Intent?) {
                 val action = intent?.action ?: return
@@ -62,13 +65,21 @@ object PackageMonitor {
                     Intent.ACTION_PACKAGE_ADDED -> {
                         if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
                         handlePackageAddedOrReplaced(ctx, name, isUpdate = false)
+                        onPackageChanged?.invoke(name)
                     }
-                    Intent.ACTION_PACKAGE_REPLACED -> handlePackageAddedOrReplaced(ctx, name, isUpdate = true)
+                    Intent.ACTION_PACKAGE_REPLACED -> {
+                        handlePackageAddedOrReplaced(ctx, name, isUpdate = true)
+                        onPackageChanged?.invoke(name)
+                    }
                     Intent.ACTION_PACKAGE_REMOVED -> {
                         if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
                         handlePackageRemoved(ctx, name)
+                        onPackageChanged?.invoke(name)
                     }
-                    Intent.ACTION_PACKAGE_FULLY_REMOVED -> handlePackageRemoved(ctx, name)
+                    Intent.ACTION_PACKAGE_FULLY_REMOVED -> {
+                        handlePackageRemoved(ctx, name)
+                        onPackageChanged?.invoke(name)
+                    }
                 }
             }
         }

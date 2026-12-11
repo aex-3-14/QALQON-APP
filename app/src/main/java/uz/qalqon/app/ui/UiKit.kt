@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -27,17 +28,18 @@ import uz.qalqon.app.core.Prefs
 object UiKit {
     data class Palette(val bg: Int, val card: Int, val text: Int, val muted: Int, val border: Int,
         val blue: Int, val tint: Int, val green: Int, val red: Int)
+    private val DARK_PALETTE = Palette(0xFF0A1024.toInt(), 0xFF202B49.toInt(), 0xFFF8F9FF.toInt(),
+        0xFFB9C5E1.toInt(), 0xFF344568.toInt(), 0xFF4B96FF.toInt(), 0xFF252F53.toInt(),
+        0xFF34D399.toInt(), 0xFFFF405C.toInt())
+    private val LIGHT_PALETTE = Palette(0xFFF5F7FD.toInt(), Color.WHITE, 0xFF14233D.toInt(),
+        0xFF526582.toInt(), 0xFFB8C7E0.toInt(), 0xFF206DE5.toInt(), 0xFFEDF2FC.toInt(),
+        0xFF0E9F6E.toInt(), 0xFFD92D20.toInt())
     fun palette(a: Activity): Palette {
         val dark = when (Prefs.appearance(a)) {
             "dark" -> true; "light" -> false
             else -> (a.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         }
-        return if (dark) Palette(0xFF0A1024.toInt(), 0xFF202B49.toInt(), 0xFFF8F9FF.toInt(),
-            0xFFB9C5E1.toInt(), 0xFF344568.toInt(), 0xFF4B96FF.toInt(), 0xFF252F53.toInt(),
-            0xFF34D399.toInt(), 0xFFFF405C.toInt())
-        else Palette(0xFFF5F7FD.toInt(), Color.WHITE, 0xFF14233D.toInt(),
-            0xFF526582.toInt(), 0xFFB8C7E0.toInt(), 0xFF206DE5.toInt(), 0xFFEDF2FC.toInt(),
-            0xFF0E9F6E.toInt(), 0xFFD92D20.toInt())
+        return if (dark) DARK_PALETTE else LIGHT_PALETTE
     }
     fun dp(c: Context, n: Int) = (n * c.resources.displayMetrics.density + .5f).toInt()
     fun shape(color: Int, radius: Float, stroke: Int? = null, strokeWidth: Int = 2) = GradientDrawable().apply {
@@ -175,7 +177,16 @@ object UiKit {
      */
     class ProgressRing(private val a: Activity) : View(a) {
         var progress: Float = 0f
-            set(value) { field = value.coerceIn(0f, 1f); invalidate() }
+            set(value) {
+                val clamped = value.coerceIn(0f, 1f)
+                if (clamped == field) return
+                field = clamped
+                invalidate()
+            }
+        private val ringStrokeInset = dp(a, 20).toFloat()
+        private val rect = RectF()
+        private var lastPct = -1
+        private var lastLabel = "0%"
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = dp(a, 11).toFloat()
@@ -189,19 +200,98 @@ object UiKit {
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val current = palette(a)
-            val radius = minOf(width, height) / 2f - dp(a, 20)
+            val radius = minOf(width, height) / 2f - ringStrokeInset
             val x = width / 2f; val y = height / 2f
             paint.color = current.tint
             canvas.drawCircle(x, y, radius, paint)
             paint.color = if (progress >= 1f) current.green else current.blue
-            val rect = android.graphics.RectF(x - radius, y - radius, x + radius, y + radius)
+            rect.set(x - radius, y - radius, x + radius, y + radius)
             canvas.drawArc(rect, -90f, progress * 360f, false, paint)
             labelPaint.color = current.text
-            val label = if (progress >= 1f) "✓" else "${(progress * 100).toInt()}%"
-            canvas.drawText(label, x, y - (labelPaint.ascent() + labelPaint.descent()) / 2f, labelPaint)
+            val pct = if (progress >= 1f) 100 else (progress * 100).toInt()
+            if (pct != lastPct) {
+                lastPct = pct
+                lastLabel = if (pct >= 100) "✓" else "$pct%"
+            }
+            canvas.drawText(lastLabel, x, y - (labelPaint.ascent() + labelPaint.descent()) / 2f, labelPaint)
         }
     }
     /** Custom vector icon keeps shield and status badge centered in its square on every density. */
+    private object IconGeometry {
+        val shield = Path().apply {
+            moveTo(12f, 2f); lineTo(20f, 6f); lineTo(20f, 12f)
+            cubicTo(20f, 17f, 17f, 20f, 12f, 22f)
+            cubicTo(7f, 20f, 4f, 17f, 4f, 12f)
+            lineTo(4f, 6f); close()
+        }
+        val shieldTick = Path().apply { moveTo(8f, 12f); lineTo(11f, 15f); lineTo(16f, 9f) }
+        val download = Path().apply { moveTo(7f, 11f); lineTo(12f, 16f); lineTo(17f, 11f) }
+        val sync = Path().apply {
+            moveTo(20f, 8f)
+            cubicTo(18.8f, 4.5f, 14.6f, 2.7f, 10.4f, 3.8f)
+            cubicTo(7.3f, 4.5f, 5f, 7.2f, 4.2f, 10.1f)
+            moveTo(15.3f, 8f); lineTo(20f, 8f); lineTo(20f, 3.3f)
+            moveTo(4f, 16f)
+            cubicTo(5.5f, 19.4f, 9.8f, 21.2f, 13.7f, 20.2f)
+            cubicTo(16.9f, 19.3f, 19f, 16.8f, 19.8f, 13.9f)
+            moveTo(8.7f, 16f); lineTo(4f, 16f); lineTo(4f, 20.7f)
+        }
+        val chevron = Path().apply { moveTo(9f, 4f); lineTo(17f, 12f); lineTo(9f, 20f) }
+        val lockArc = RectF(8f, 3f, 16f, 14f)
+        val moon = Path().apply {
+            moveTo(19.6f, 15.5f)
+            cubicTo(18.3f, 16.4f, 16.8f, 16.7f, 15.3f, 16.4f)
+            cubicTo(10.4f, 15.4f, 8.6f, 9.9f, 11.4f, 5.5f)
+            cubicTo(6.5f, 5.8f, 3.4f, 10f, 4.6f, 14.9f)
+            cubicTo(5.5f, 19.3f, 9.7f, 21.9f, 14.1f, 20.8f)
+            cubicTo(16.5f, 20.2f, 18.4f, 18.1f, 19.6f, 15.5f)
+            close()
+        }
+        val sunRays = FloatArray(32).also { rays ->
+            for (i in 0 until 8) {
+                val a = i * Math.PI / 4.0
+                val cs = kotlin.math.cos(a).toFloat(); val sn = kotlin.math.sin(a).toFloat()
+                val off = i * 4
+                rays[off] = 12f + 7f * cs; rays[off + 1] = 12f + 7f * sn
+                rays[off + 2] = 12f + 10f * cs; rays[off + 3] = 12f + 10f * sn
+            }
+        }
+        val check = Path().apply { moveTo(5f, 12f); lineTo(10f, 17f); lineTo(19f, 7f) }
+        val globeOval = RectF(8f, 3f, 16f, 21f)
+        val file = Path().apply {
+            moveTo(6f, 2f); lineTo(15f, 2f); lineTo(20f, 7f)
+            lineTo(20f, 22f); lineTo(6f, 22f); close()
+        }
+        val trash = Path().apply {
+            moveTo(6f, 8f); lineTo(7f, 21f); lineTo(17f, 21f); lineTo(18f, 8f)
+        }
+        val bell = Path().apply {
+            arcTo(RectF(6f, 2f, 18f, 14f), 180f, 180f, false)
+            cubicTo(18f, 12.5f, 19.41f, 13.96f, 20.74f, 15.33f)
+            arcTo(RectF(19f, 15f, 21f, 17f), -42f, 132f, false)
+            lineTo(4f, 17f)
+            arcTo(RectF(3f, 15f, 5f, 17f), 90f, 132f, false)
+            cubicTo(4.59f, 13.96f, 6f, 12.5f, 6f, 8f)
+            close()
+        }
+        val bellClapper = RectF(10f, 18f, 14f, 22f)
+        val help = Path().apply {
+            moveTo(9f, 9f); cubicTo(9f, 5f, 16.5f, 5f, 16.5f, 10f)
+            cubicTo(16.5f, 12.5f, 12f, 12f, 12f, 15.5f)
+        }
+        val warning = Path().apply { moveTo(12f, 2f); lineTo(22f, 20f); lineTo(2f, 20f); close() }
+        val home = Path().apply {
+            moveTo(3f, 11f); lineTo(12f, 3f); lineTo(21f, 11f)
+            lineTo(21f, 21f); lineTo(15f, 21f); lineTo(15f, 15f)
+            lineTo(9f, 15f); lineTo(9f, 21f); lineTo(3f, 21f); close()
+        }
+        val chevronUp = Path().apply { moveTo(5f, 15f); lineTo(12f, 9f); lineTo(19f, 15f) }
+        val chevronDown = Path().apply { moveTo(5f, 9f); lineTo(12f, 15f); lineTo(19f, 9f) }
+        val dbTop = RectF(4f, 3f, 20f, 9f)
+        val dbMid = RectF(4f, 10f, 20f, 16f)
+        val dbBot = RectF(4f, 16f, 20f, 22f)
+    }
+
     class Icon(c: Context, private val kind: String, private val stroke: Int = Color.WHITE) : View(c) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = stroke; style = Paint.Style.STROKE; strokeWidth = 2.2f
@@ -213,27 +303,14 @@ object UiKit {
             val save = canvas.save()
             canvas.translate((width - 24f * scale) / 2f, (height - 24f * scale) / 2f)
             canvas.scale(scale, scale)
-            val path = Path()
             when (kind) {
-                "shield" -> {
-                    path.moveTo(12f, 2f); path.lineTo(20f, 6f); path.lineTo(20f, 12f)
-                    path.cubicTo(20f, 17f, 17f, 20f, 12f, 22f)
-                    path.cubicTo(7f, 20f, 4f, 17f, 4f, 12f)
-                    path.lineTo(4f, 6f); path.close(); canvas.drawPath(path, paint)
-                }
+                "shield" -> canvas.drawPath(IconGeometry.shield, paint)
                 "shieldcheck" -> {
-                    path.moveTo(12f, 2f); path.lineTo(20f, 6f); path.lineTo(20f, 12f)
-                    path.cubicTo(20f, 17f, 17f, 20f, 12f, 22f)
-                    path.cubicTo(7f, 20f, 4f, 17f, 4f, 12f)
-                    path.lineTo(4f, 6f); path.close(); canvas.drawPath(path, paint)
-                    val tick = Path().apply { moveTo(8f, 12f); lineTo(11f, 15f); lineTo(16f, 9f) }
-                    canvas.drawPath(tick, paint)
+                    canvas.drawPath(IconGeometry.shield, paint)
+                    canvas.drawPath(IconGeometry.shieldTick, paint)
                 }
                 "shieldkey" -> {
-                    path.moveTo(12f, 2f); path.lineTo(20f, 6f); path.lineTo(20f, 12f)
-                    path.cubicTo(20f, 17f, 17f, 20f, 12f, 22f)
-                    path.cubicTo(7f, 20f, 4f, 17f, 4f, 12f)
-                    path.lineTo(4f, 6f); path.close(); canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.shield, paint)
                     paint.strokeWidth = 1.9f
                     canvas.drawCircle(12f, 9.2f, 2.3f, paint)
                     canvas.drawLine(12f, 11.5f, 12f, 17.5f, paint)
@@ -243,26 +320,17 @@ object UiKit {
                 }
                 "download" -> {
                     canvas.drawLine(12f, 3f, 12f, 16f, paint)
-                    path.moveTo(7f, 11f); path.lineTo(12f, 16f); path.lineTo(17f, 11f)
-                    canvas.drawPath(path, paint); canvas.drawLine(4f, 21f, 20f, 21f, paint)
+                    canvas.drawPath(IconGeometry.download, paint); canvas.drawLine(4f, 21f, 20f, 21f, paint)
                 }
                 "sync" -> {
                     // Standard two-arrow refresh shape, centered and joined at the heads.
                     paint.strokeWidth = 2.25f
-                    path.moveTo(20f, 8f)
-                    path.cubicTo(18.8f, 4.5f, 14.6f, 2.7f, 10.4f, 3.8f)
-                    path.cubicTo(7.3f, 4.5f, 5f, 7.2f, 4.2f, 10.1f)
-                    path.moveTo(15.3f, 8f); path.lineTo(20f, 8f); path.lineTo(20f, 3.3f)
-                    path.moveTo(4f, 16f)
-                    path.cubicTo(5.5f, 19.4f, 9.8f, 21.2f, 13.7f, 20.2f)
-                    path.cubicTo(16.9f, 19.3f, 19f, 16.8f, 19.8f, 13.9f)
-                    path.moveTo(8.7f, 16f); path.lineTo(4f, 16f); path.lineTo(4f, 20.7f)
-                    canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.sync, paint)
                 }
-                "chevron" -> { path.moveTo(9f, 4f); path.lineTo(17f, 12f); path.lineTo(9f, 20f); canvas.drawPath(path, paint) }
+                "chevron" -> canvas.drawPath(IconGeometry.chevron, paint)
                 "lock" -> {
                     canvas.drawRoundRect(4f, 10f, 20f, 22f, 2f, 2f, paint)
-                    canvas.drawArc(android.graphics.RectF(8f, 3f, 16f, 14f), 180f, 180f, false, paint)
+                    canvas.drawArc(IconGeometry.lockArc, 180f, 180f, false, paint)
                 }
                 "info" -> {
                     canvas.drawCircle(12f, 12f, 9f, paint)
@@ -272,21 +340,14 @@ object UiKit {
                 "moon" -> {
                     // One clean crescent, following the same rounded stroke as other icons.
                     paint.strokeWidth = 2.15f
-                    path.moveTo(19.6f, 15.5f)
-                    path.cubicTo(18.3f, 16.4f, 16.8f, 16.7f, 15.3f, 16.4f)
-                    path.cubicTo(10.4f, 15.4f, 8.6f, 9.9f, 11.4f, 5.5f)
-                    path.cubicTo(6.5f, 5.8f, 3.4f, 10f, 4.6f, 14.9f)
-                    path.cubicTo(5.5f, 19.3f, 9.7f, 21.9f, 14.1f, 20.8f)
-                    path.cubicTo(16.5f, 20.2f, 18.4f, 18.1f, 19.6f, 15.5f)
-                    path.close()
-                    canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.moon, paint)
                 }
                 "sun" -> {
                     canvas.drawCircle(12f, 12f, 5f, paint)
-                    for (i in 0 until 8) {
-                        val a = i * Math.PI / 4.0
-                        val cs = kotlin.math.cos(a).toFloat(); val sn = kotlin.math.sin(a).toFloat()
-                        canvas.drawLine(12f+7f*cs,12f+7f*sn,12f+10f*cs,12f+10f*sn,paint)
+                    var i = 0
+                    while (i < 32) {
+                        canvas.drawLine(IconGeometry.sunRays[i], IconGeometry.sunRays[i + 1], IconGeometry.sunRays[i + 2], IconGeometry.sunRays[i + 3], paint)
+                        i += 4
                     }
                 }
                 "desktop" -> {
@@ -294,59 +355,43 @@ object UiKit {
                     canvas.drawLine(12f, 17f, 12f, 21f, paint)
                     canvas.drawLine(7f, 21f, 17f, 21f, paint)
                 }
-                "check" -> { path.moveTo(5f, 12f); path.lineTo(10f, 17f); path.lineTo(19f, 7f); canvas.drawPath(path, paint) }
+                "check" -> canvas.drawPath(IconGeometry.check, paint)
                 "globe" -> {
                     canvas.drawCircle(12f, 12f, 9f, paint); canvas.drawLine(3f, 12f, 21f, 12f, paint)
-                    val oval = android.graphics.RectF(8f, 3f, 16f, 21f); canvas.drawOval(oval, paint)
+                    canvas.drawOval(IconGeometry.globeOval, paint)
                 }
                 "file" -> {
-                    path.moveTo(6f, 2f); path.lineTo(15f, 2f); path.lineTo(20f, 7f)
-                    path.lineTo(20f, 22f); path.lineTo(6f, 22f); path.close(); canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.file, paint)
                     canvas.drawLine(15f, 2f, 15f, 7f, paint); canvas.drawLine(15f, 7f, 20f, 7f, paint)
                 }
                 "trash" -> {
                     canvas.drawLine(4f, 6f, 20f, 6f, paint)
                     canvas.drawLine(9f, 3f, 15f, 3f, paint)
-                    path.moveTo(6f, 8f); path.lineTo(7f, 21f); path.lineTo(17f, 21f)
-                    path.lineTo(18f, 8f); canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.trash, paint)
                     canvas.drawLine(10f, 10f, 10f, 18f, paint)
                     canvas.drawLine(14f, 10f, 14f, 18f, paint)
                 }
                 "clock" -> { canvas.drawCircle(12f, 12f, 9f, paint); canvas.drawLine(12f, 7f, 12f, 12f, paint); canvas.drawLine(12f, 12f, 16f, 14f, paint) }
                 "bell" -> {
                     // Balanced flared notification bell with a subtle separated clapper arc.
-                    path.arcTo(android.graphics.RectF(6f, 2f, 18f, 14f), 180f, 180f, false)
-                    path.cubicTo(18f, 12.5f, 19.41f, 13.96f, 20.74f, 15.33f)
-                    path.arcTo(android.graphics.RectF(19f, 15f, 21f, 17f), -42f, 132f, false)
-                    path.lineTo(4f, 17f)
-                    path.arcTo(android.graphics.RectF(3f, 15f, 5f, 17f), 90f, 132f, false)
-                    path.cubicTo(4.59f, 13.96f, 6f, 12.5f, 6f, 8f)
-                    path.close()
-                    canvas.drawPath(path, paint)
-                    canvas.drawArc(android.graphics.RectF(10f, 18f, 14f, 22f), 30f, 120f, false, paint)
+                    canvas.drawPath(IconGeometry.bell, paint)
+                    canvas.drawArc(IconGeometry.bellClapper, 30f, 120f, false, paint)
                 }
                 "help" -> {
                     canvas.drawCircle(12f, 12f, 9f, paint)
-                    path.moveTo(9f, 9f); path.cubicTo(9f, 5f, 16.5f, 5f, 16.5f, 10f)
-                    path.cubicTo(16.5f, 12.5f, 12f, 12f, 12f, 15.5f)
-                    canvas.drawPath(path, paint); canvas.drawCircle(12f, 19f, 1.3f, paint)
+                    canvas.drawPath(IconGeometry.help, paint); canvas.drawCircle(12f, 19f, 1.3f, paint)
                 }
                 "warning" -> {
-                    path.moveTo(12f, 2f); path.lineTo(22f, 20f); path.lineTo(2f, 20f)
-                    path.close(); canvas.drawPath(path, paint)
+                    canvas.drawPath(IconGeometry.warning, paint)
                     canvas.drawLine(12f, 8f, 12f, 14f, paint)
                     canvas.drawPoint(12f, 17f, paint)
                 }
                 "settings" -> {
-                    for (y in arrayOf(7f, 17f)) canvas.drawLine(3f, y, 21f, y, paint)
+                    canvas.drawLine(3f, 7f, 21f, 7f, paint)
+                    canvas.drawLine(3f, 17f, 21f, 17f, paint)
                     canvas.drawCircle(16f, 7f, 2.5f, paint); canvas.drawCircle(8f, 17f, 2.5f, paint)
                 }
-                "home" -> {
-                    path.moveTo(3f, 11f); path.lineTo(12f, 3f); path.lineTo(21f, 11f)
-                    path.lineTo(21f, 21f); path.lineTo(15f, 21f); path.lineTo(15f, 15f)
-                    path.lineTo(9f, 15f); path.lineTo(9f, 21f); path.lineTo(3f, 21f); path.close()
-                    canvas.drawPath(path, paint)
-                }
+                "home" -> canvas.drawPath(IconGeometry.home, paint)
                 "scan" -> {
                     canvas.drawLine(3f, 8f, 3f, 4f, paint); canvas.drawLine(3f, 4f, 8f, 4f, paint)
                     canvas.drawLine(16f, 4f, 21f, 4f, paint); canvas.drawLine(21f, 4f, 21f, 8f, paint)
@@ -363,7 +408,8 @@ object UiKit {
                     canvas.drawLine(15f, 20.5f, 21.5f, 13f, paint)
                 }
                 "app-list" -> {
-                    for (y in arrayOf(5f, 12f, 19f)) {
+                    for (i in 0..2) {
+                        val y = 5f + i * 7f
                         canvas.drawRoundRect(3f, y - 2f, 7f, y + 2f, 1f, 1f, paint)
                         canvas.drawLine(10f, y, 21f, y, paint)
                     }
@@ -384,16 +430,12 @@ object UiKit {
                     canvas.drawLine(7f, 10f, 10f, 13f, paint)
                     canvas.drawLine(10f, 13f, 14f, 7f, paint)
                 }
-                "chevron-up", "chevron-down" -> {
-                    val top = if (kind == "chevron-up") 15f else 9f
-                    val bottom = if (kind == "chevron-up") 9f else 15f
-                    path.moveTo(5f, top); path.lineTo(12f, bottom); path.lineTo(19f, top)
-                    canvas.drawPath(path, paint)
-                }
+                "chevron-up" -> canvas.drawPath(IconGeometry.chevronUp, paint)
+                "chevron-down" -> canvas.drawPath(IconGeometry.chevronDown, paint)
                 "database" -> {
-                    canvas.drawOval(android.graphics.RectF(4f, 3f, 20f, 9f), paint)
-                    canvas.drawArc(android.graphics.RectF(4f, 10f, 20f, 16f), 0f, 180f, false, paint)
-                    canvas.drawArc(android.graphics.RectF(4f, 16f, 20f, 22f), 0f, 180f, false, paint)
+                    canvas.drawOval(IconGeometry.dbTop, paint)
+                    canvas.drawArc(IconGeometry.dbMid, 0f, 180f, false, paint)
+                    canvas.drawArc(IconGeometry.dbBot, 0f, 180f, false, paint)
                     canvas.drawLine(4f, 6f, 4f, 19f, paint); canvas.drawLine(20f, 6f, 20f, 19f, paint)
                 }
                 else -> canvas.drawCircle(12f, 12f, 8f, paint)

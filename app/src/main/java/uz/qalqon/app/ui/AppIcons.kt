@@ -10,15 +10,31 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import java.io.File
-import java.util.concurrent.Executors
+import java.lang.ref.WeakReference
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Real app icons loaded outside the UI thread; bounded cache protects low-RAM phones. */
 internal object AppIcons {
     // This is a count bound, not unlimited cached Bitmap retention.
-    private val cache = LruCache<String, Drawable.ConstantState>(48)
-    private val io = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "QALQON-AppIcons").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
-    }
+    private val cache = LruCache<String, Drawable.ConstantState>(128)
+    private val workerSeq = AtomicInteger(1)
+    private val io = ThreadPoolExecutor(
+        2,
+        2,
+        15L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        ThreadFactory { task ->
+            Thread(task, "QALQON-AppIcons-${workerSeq.getAndIncrement()}").apply {
+                isDaemon = true
+                priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
+            }
+        }
+    ).apply { allowCoreThreadTimeOut(true) }
 
     private fun iconView(a: Activity, key: String, load: (Context) -> Drawable): View {
         val frame = FrameLayout(a).apply {
@@ -37,10 +53,20 @@ internal object AppIcons {
             image.setImageDrawable(current.newDrawable(a.resources).mutate())
         } else {
             val context = a.applicationContext
+            val imageRef = WeakReference(image)
+            val activityRef = WeakReference(a)
             io.execute {
+                val host = activityRef.get()
+                if (host == null || host.isFinishing || host.isDestroyed) return@execute
+                val target = imageRef.get() ?: return@execute
                 val drawable = runCatching { load(context) }.getOrNull() ?: return@execute
                 drawable.constantState?.let { state -> synchronized(cache) { cache.put(key, state) } }
-                image.post { image.setImageDrawable(drawable) }
+                target.post {
+                    val act = activityRef.get()
+                    if (act != null && !act.isFinishing && !act.isDestroyed) {
+                        imageRef.get()?.setImageDrawable(drawable)
+                    }
+                }
             }
         }
         return frame

@@ -2,6 +2,7 @@ package uz.qalqon.app.ai
 
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.os.PowerManager
 import uz.qalqon.app.core.DebugLog
 import java.io.FileInputStream
 import java.io.FileNotFoundException
@@ -23,14 +24,57 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Heavy ML weights and the ONNX Runtime `.ort` session load swiftly on demand
  *   via [ensureLoaded] / [assess] only when an uncached, non-blocklisted domain needs scoring.
  * - Heavy ML weights automatically offload after [DEFAULT_IDLE_OFFLOAD_MS] of inactivity,
- *   or immediately on screen-off, VPN stop, AI toggle off, app background (when VPN is off),
+ *   30 seconds after screen-off ([SCREEN_OFF_OFFLOAD_MS], cancelled if the screen wakes up),
+ *   or immediately on VPN stop, AI toggle off, app background (when VPN is off),
  *   or Android memory trim events—while keeping the LRU cache and local blocklist active.
  */
+internal class ScreenOffOffloadController(
+    private val scheduleTask: (delayMs: Long, task: () -> Unit) -> (() -> Unit)?,
+    private val isScreenInteractive: () -> Boolean,
+    private val performOffload: () -> Unit
+) {
+    private val lock = Any()
+    private var cancelPending: (() -> Unit)? = null
+    private var generation = 0L
+
+    fun onScreenOff(delayMs: Long) {
+        val boundedDelayMs = delayMs.coerceAtLeast(1_000L)
+        synchronized(lock) {
+            cancelPending?.invoke()
+            cancelPending = null
+            val ticket = ++generation
+            cancelPending = scheduleTask(boundedDelayMs) {
+                val shouldOffload = synchronized(lock) {
+                    if (generation != ticket) false
+                    else {
+                        cancelPending = null
+                        !isScreenInteractive()
+                    }
+                }
+                if (shouldOffload) {
+                    performOffload()
+                }
+            }
+        }
+    }
+
+    fun onScreenOn() = cancel()
+
+    fun cancel() {
+        synchronized(lock) {
+            generation++
+            cancelPending?.invoke()
+            cancelPending = null
+        }
+    }
+}
+
 object AiPhishingStore {
     enum class Status { LOADING, READY, UNAVAILABLE }
 
     const val ASSET_DIR = "ai_model"
     const val DEFAULT_IDLE_OFFLOAD_MS = 180_000L
+    const val SCREEN_OFF_OFFLOAD_MS = 30_000L
 
     private val gate = Any()
     private val timerLock = Any()
@@ -42,6 +86,7 @@ object AiPhishingStore {
     @Volatile private var failureReason: String? = null
     @Volatile private var idleTask: ScheduledFuture<*>? = null
     @Volatile private var cachedBundledVersion: String? = null
+    @Volatile private var appContextRef: Context? = null
 
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "QALQON-AiIdle").apply {
@@ -49,6 +94,22 @@ object AiPhishingStore {
             priority = Thread.MIN_PRIORITY
         }
     }
+
+    private val screenOffController = ScreenOffOffloadController(
+        scheduleTask = { delayMs, task ->
+            val future = runCatching {
+                idleScheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+            }.getOrNull()
+            future?.let { f -> { f.cancel(false) } }
+        },
+        isScreenInteractive = {
+            val ctx = appContextRef
+            (ctx?.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == true
+        },
+        performOffload = {
+            offload(appContextRef, "screen_off")
+        }
+    )
 
     /** Current lifecycle verification state of the offline phishing model. */
     fun status(): Status = currentStatus
@@ -93,6 +154,7 @@ object AiPhishingStore {
             return
         }
         val appCtx = c.applicationContext
+        appContextRef = appCtx
         if (!preloadStarted.compareAndSet(false, true)) {
             if (onLoaded != null) {
                 Thread({
@@ -100,7 +162,7 @@ object AiPhishingStore {
                     onLoaded()
                 }, "QALQON-AiModelWait").apply {
                     isDaemon = true
-                    priority = Thread.MIN_PRIORITY
+                    priority = Thread.NORM_PRIORITY
                 }.start()
             }
             return
@@ -114,7 +176,7 @@ object AiPhishingStore {
             }
         }, "QALQON-AiModelInit").apply {
             isDaemon = true
-            priority = Thread.MIN_PRIORITY
+            priority = Thread.NORM_PRIORITY
         }.start()
     }
 
@@ -128,6 +190,7 @@ object AiPhishingStore {
         }
         if (currentStatus == Status.UNAVAILABLE) return null
         val appCtx = c.applicationContext
+        appContextRef = appCtx
         return synchronized(gate) {
             if (currentStatus == Status.READY) {
                 loaded?.let { return@synchronized it }
@@ -242,6 +305,7 @@ object AiPhishingStore {
 
     private fun markUnavailableLocked(appCtx: Context, message: String, err: Throwable?) {
         cancelIdleOffload()
+        cancelScreenOffOffload()
         lastLoggedLoadCount.set(0)
         val prev = loaded
         loaded = null
@@ -264,11 +328,31 @@ object AiPhishingStore {
     }
 
     /**
+     * Schedules heavy ML weights to offload after [delayMs] of screen-off time.
+     * Cancelled immediately if the screen turns back on before [delayMs] elapses.
+     */
+    fun scheduleScreenOffOffload(c: Context, delayMs: Long = SCREEN_OFF_OFFLOAD_MS) {
+        val appCtx = c.applicationContext
+        appContextRef = appCtx
+        if (loaded?.isWeightsLoaded != true) {
+            cancelScreenOffOffload()
+            return
+        }
+        screenOffController.onScreenOff(delayMs)
+    }
+
+    /** Cancels any pending screen-off offload timer (e.g. when the screen wakes up). */
+    fun cancelScreenOffOffload() {
+        screenOffController.cancel()
+    }
+
+    /**
      * Immediately releases heavy ML weights from RAM while keeping metadata,
      * thresholds, local blocklist, and LRU prediction cache intact.
      */
     fun offload(c: Context?, reason: String = "manual"): Boolean {
         cancelIdleOffload()
+        cancelScreenOffOffload()
         val classifier = loaded ?: return false
         if (!classifier.isWeightsLoaded) return false
         val elapsed = classifier.offload()

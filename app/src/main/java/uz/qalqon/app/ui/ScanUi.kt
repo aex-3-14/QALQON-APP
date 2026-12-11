@@ -33,6 +33,7 @@ import uz.qalqon.app.security.Verdict
 import java.io.File
 
 /** Live scan progress, scan summary dashboard, saved-APK browser, and single-APK result screens. */
+private val PACKAGE_LIKE_RE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
 internal fun MainActivity.scanPage(c: LinearLayout) {
     if (initialScanRunning && !scanInProgress) {
         card(c) { block ->
@@ -250,6 +251,133 @@ internal fun MainActivity.scanResultDashboard(c: LinearLayout, summary: DeviceSc
     fun dangerousIssue(issue: DeviceScanner.Issue): Boolean =
         issue.verdict == Verdict.MALICIOUS || issue.reason.startsWith("High-risk:") ||
             report[issue.label]?.group == "malicious"
+    val issuesContainer = UiKit.stack(this)
+    fun populateIssues() {
+        issuesContainer.removeAllViews()
+        val visibleIssues = summary.issues.filter {
+            val dangerous = dangerousIssue(it)
+            when (scanIssueFilter) {
+                "malicious" -> dangerous
+                "risky" -> !dangerous
+                else -> true
+            }
+        }.sortedWith(compareBy<DeviceScanner.Issue> {
+            // 0.8.5: installed apps first, then saved APK archives.
+            if (report[it.label] != null) 0 else 1
+        }.thenBy {
+            when {
+                it.verdict == Verdict.MALICIOUS -> 0
+                dangerousIssue(it) -> 1
+                !it.reason.startsWith("Unverified installation source") -> 2
+                else -> 3
+            }
+        }.thenBy { (report[it.label]?.name ?: storedIssues[it.label]?.filename ?: it.label).lowercase() })
+        if (summary.issues.isNotEmpty() && visibleIssues.isEmpty()) {
+            add(issuesContainer, l("Bu toifada topilma yo‘q", "Бу тоифада топилма йўқ",
+                "В этой категории ничего нет", "No findings in this category"), 14f, muted = true)
+            return
+        }
+        for (issue in visibleIssues) {
+            val entry = report[issue.label]
+            val storedFile = if (entry == null) storedIssues[issue.label] else null
+            // A saved manual report must never show a removed package as a ghost alert.
+            if (entry == null && storedFile == null &&
+                issue.label.matches(PACKAGE_LIKE_RE)) continue
+            val malicious = issue.verdict == Verdict.MALICIOUS
+            val highRisk = dangerousIssue(issue) && !malicious
+            val isOverlayReview = !malicious && !highRisk &&
+                issue.reason.startsWith("Overlay permission requested")
+            val color = if (malicious || highRisk) p.red else if (isOverlayReview) p.muted else 0xFFEAA43B.toInt()
+            card(issuesContainer) { block ->
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                row.addView(when {
+                    entry != null -> AppIcons.installed(this, entry.pkg, entry.updateTime)
+                    storedFile != null -> AppIcons.archive(this, storedFile.path, storedFile.size, storedFile.modified)
+                    else -> UiKit.iconBox(this, "warning", color, if (malicious)
+                        (if (dark) 0xFF3D141A.toInt() else 0xFFFDE6E8.toInt())
+                        else toneBg, 40)
+                })
+                val info = UiKit.stack(this).apply { setPadding(dp(10), 0, dp(5), 0) }
+                add(info, entry?.name ?: storedFile?.filename ?: issue.label, 15f, bold = true)
+                if (storedFile != null) add(info,
+                    l("Saqlangan APK fayl", "Сақланган APK файл", "Сохранённый APK", "Saved APK file") +
+                        " • " + File(storedFile.path).parent.orEmpty(), 11.5f, muted = true)
+                add(info, when {
+                    storedFile != null && (malicious || highRisk) ->
+                        l("Xavfli APK fayl", "Хавфли APK файл", "Опасный APK-файл", "Dangerous APK file")
+                    malicious || highRisk ->
+                        l("Xavfli ilova", "Хавфли илова", "Опасное приложение", "Dangerous app detected")
+                    isOverlayReview ->
+                        l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
+                    storedFile != null ->
+                        l("Shubhali — APK faylni ko‘rib chiqing", "Шубҳали — APK файлни кўриб чиқинг",
+                            "Подозрительно — проверьте APK", "Suspicious — review this APK")
+                    issue.reason.startsWith("Unverified app store:") ->
+                        l("Shubhali — tasdiqlanmagan do‘kon", "Шубҳали — тасдиқланмаган дўкон",
+                            "Подозрительно — неподтверждённый магазин", "Suspicious — unverified app store")
+                    issue.reason.startsWith("Unverified installation source") ->
+                        l("Shubhali — noma’lum manba", "Шубҳали — номаълум манба",
+                            "Подозрительно — неизвестный источник", "Suspicious — unknown source")
+                    else -> l("Shubhali — ko‘rib chiqing", "Шубҳали — кўриб чиқинг",
+                        "Подозрительно — проверьте", "Suspicious — review this app")
+                }, 13f, bold = true)
+                info.getChildAt(info.childCount - 1)
+                    .let { (it as TextView).setTextColor(color) }
+                row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                val removable = entry != null && !entry.systemApp
+                val action = text(l("Batafsil", "Батафсил", "Подробнее", "Details"),
+                    13f, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
+                    background = UiKit.shape(p.blue, dp(11).toFloat())
+                    isClickable = true; isFocusable = true
+                    setOnClickListener {
+                        if (entry != null) showAppDetails(entry, if (malicious)
+                            l("Ma’lum zararli dastur", "Маълум зарарли дастур", "Известная угроза", "Known malware")
+                            else if (highRisk) l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
+                            else if (isOverlayReview) l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
+                            else l("Shubhali", "Шубҳали", "Подозрительно", "Suspicious"))
+                        else if (storedFile != null) showStoredApkDetails(storedFile)
+                        else AlertDialog.Builder(activity)
+                            .setTitle(issue.label).setMessage(localizedReason(issue.reason,
+                                apkFile = SplitArchiveScanner.classifyFileName(issue.label) != null))
+                            .setPositiveButton(l("Tayyor", "Тайёр", "Готово", "Done"), null)
+                            .show().also { styleDialog(it) }
+                    }
+                }
+                row.addView(action)
+                if (storedFile != null) {
+                    info.isClickable = true; info.isFocusable = true
+                    info.contentDescription = storedFile.filename
+                    info.setOnClickListener { showStoredApkDetails(storedFile) }
+                }
+                if (entry != null) {
+                    info.isClickable = true; info.isFocusable = true
+                    info.contentDescription = entry.name
+                    info.setOnClickListener { showAppDetails(entry, if (malicious)
+                        l("Xavfli", "Хавфли", "Опасное", "Dangerous")
+                        else if (isOverlayReview) l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
+                        else l("Shubhali", "Шубҳали", "Подозрительное", "Suspicious")) }
+                }
+                block.addView(row)
+                if (removable && entry != null) {
+                    val delete = text(l("O‘chirish", "Ўчириш", "Удалить", "Delete"),
+                        14f, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.WHITE)
+                        background = UiKit.shape(p.red, dp(11).toFloat())
+                        isClickable = true; isFocusable = true
+                        contentDescription = "${entry.name}: " + l("O‘chirish", "Ўчириш", "Удалить", "Delete")
+                        setOnClickListener { confirmUninstall(entry.pkg, entry.name) }
+                    }
+                    block.addView(delete, LinearLayout.LayoutParams(-1, dp(44)).apply {
+                        topMargin = dp(10)
+                    })
+                }
+            }
+        }
+    }
     if (summary.issues.isNotEmpty()) {
         add(c, l("Topilmalarni ko‘rish", "Топилмаларни кўриш", "Найденные проблемы", "Review findings"),
             18f, bold = true)
@@ -263,130 +391,10 @@ internal fun MainActivity.scanResultDashboard(c: LinearLayout, summary: DeviceSc
                 "Опасные ($dangerousIssues)", "Dangerous ($dangerousIssues)"),
             "risky" to l("Shubhali ($suspiciousIssues)", "Шубҳали ($suspiciousIssues)",
                 "Подозрительные ($suspiciousIssues)", "Suspicious ($suspiciousIssues)")),
-            scanIssueFilter, 3) { scanIssueFilter = it; render() }
+            scanIssueFilter, 3) { scanIssueFilter = it; populateIssues() }
         gap(c, 12)
-    }
-    val visibleIssues = summary.issues.filter {
-        val dangerous = dangerousIssue(it)
-        when (scanIssueFilter) {
-            "malicious" -> dangerous
-            "risky" -> !dangerous
-            else -> true
-        }
-    }.sortedWith(compareBy<DeviceScanner.Issue> {
-        // 0.8.5: installed apps first, then saved APK archives.
-        if (report[it.label] != null) 0 else 1
-    }.thenBy {
-        when {
-            it.verdict == Verdict.MALICIOUS -> 0
-            dangerousIssue(it) -> 1
-            !it.reason.startsWith("Unverified installation source") -> 2
-            else -> 3
-        }
-    }.thenBy { (report[it.label]?.name ?: storedIssues[it.label]?.filename ?: it.label).lowercase() })
-    if (summary.issues.isNotEmpty() && visibleIssues.isEmpty()) {
-        add(c, l("Bu toifada topilma yo‘q", "Бу тоифада топилма йўқ",
-            "В этой категории ничего нет", "No findings in this category"), 14f, muted = true)
-    }
-    for (issue in visibleIssues) {
-        val entry = report[issue.label]
-        val storedFile = if (entry == null) storedIssues[issue.label] else null
-        // A saved manual report must never show a removed package as a ghost alert.
-        if (entry == null && storedFile == null &&
-            issue.label.matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+"))) continue
-        val malicious = issue.verdict == Verdict.MALICIOUS
-        val highRisk = dangerousIssue(issue) && !malicious
-        val isOverlayReview = !malicious && !highRisk &&
-            issue.reason.startsWith("Overlay permission requested")
-        val color = if (malicious || highRisk) p.red else if (isOverlayReview) p.muted else 0xFFEAA43B.toInt()
-        card(c) { block ->
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            row.addView(when {
-                entry != null -> AppIcons.installed(this, entry.pkg, entry.updateTime)
-                storedFile != null -> AppIcons.archive(this, storedFile.path, storedFile.size, storedFile.modified)
-                else -> UiKit.iconBox(this, "warning", color, if (malicious)
-                    (if (dark) 0xFF3D141A.toInt() else 0xFFFDE6E8.toInt())
-                    else toneBg, 40)
-            })
-            val info = UiKit.stack(this).apply { setPadding(dp(10), 0, dp(5), 0) }
-            add(info, entry?.name ?: storedFile?.filename ?: issue.label, 15f, bold = true)
-            if (storedFile != null) add(info,
-                l("Saqlangan APK fayl", "Сақланган APK файл", "Сохранённый APK", "Saved APK file") +
-                    " • " + File(storedFile.path).parent.orEmpty(), 11.5f, muted = true)
-            add(info, when {
-                storedFile != null && (malicious || highRisk) ->
-                    l("Xavfli APK fayl", "Хавфли APK файл", "Опасный APK-файл", "Dangerous APK file")
-                malicious || highRisk ->
-                    l("Xavfli ilova", "Хавфли илова", "Опасное приложение", "Dangerous app detected")
-                isOverlayReview ->
-                    l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
-                storedFile != null ->
-                    l("Shubhali — APK faylni ko‘rib chiqing", "Шубҳали — APK файлни кўриб чиқинг",
-                        "Подозрительно — проверьте APK", "Suspicious — review this APK")
-                issue.reason.startsWith("Unverified app store:") ->
-                    l("Shubhali — tasdiqlanmagan do‘kon", "Шубҳали — тасдиқланмаган дўкон",
-                        "Подозрительно — неподтверждённый магазин", "Suspicious — unverified app store")
-                issue.reason.startsWith("Unverified installation source") ->
-                    l("Shubhali — noma’lum manba", "Шубҳали — номаълум манба",
-                        "Подозрительно — неизвестный источник", "Suspicious — unknown source")
-                else -> l("Shubhali — ko‘rib chiqing", "Шубҳали — кўриб чиқинг",
-                    "Подозрительно — проверьте", "Suspicious — review this app")
-            }, 13f, bold = true)
-            info.getChildAt(info.childCount - 1)
-                .let { (it as TextView).setTextColor(color) }
-            row.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-            val removable = entry != null && !entry.systemApp
-            val action = text(l("Batafsil", "Батафсил", "Подробнее", "Details"),
-                13f, bold = true).apply {
-                gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
-                setPadding(dp(10), dp(7), dp(10), dp(7))
-                background = UiKit.shape(p.blue, dp(11).toFloat())
-                isClickable = true; isFocusable = true
-                setOnClickListener {
-                    if (entry != null) showAppDetails(entry, if (malicious)
-                        l("Ma’lum zararli dastur", "Маълум зарарли дастур", "Известная угроза", "Known malware")
-                        else if (highRisk) l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
-                        else if (isOverlayReview) l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
-                        else l("Shubhali", "Шубҳали", "Подозрительно", "Suspicious"))
-                    else if (storedFile != null) showStoredApkDetails(storedFile)
-                    else AlertDialog.Builder(activity)
-                        .setTitle(issue.label).setMessage(localizedReason(issue.reason,
-                            apkFile = SplitArchiveScanner.classifyFileName(issue.label) != null))
-                        .setPositiveButton(l("Tayyor", "Тайёр", "Готово", "Done"), null)
-                        .show().also { styleDialog(it) }
-                }
-            }
-            row.addView(action)
-            if (storedFile != null) {
-                info.isClickable = true; info.isFocusable = true
-                info.contentDescription = storedFile.filename
-                info.setOnClickListener { showStoredApkDetails(storedFile) }
-            }
-            if (entry != null) {
-                info.isClickable = true; info.isFocusable = true
-                info.contentDescription = entry.name
-                info.setOnClickListener { showAppDetails(entry, if (malicious)
-                    l("Xavfli", "Хавфли", "Опасное", "Dangerous")
-                    else if (isOverlayReview) l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
-                    else l("Shubhali", "Шубҳали", "Подозрительное", "Suspicious")) }
-            }
-            block.addView(row)
-            if (removable && entry != null) {
-                val delete = text(l("O‘chirish", "Ўчириш", "Удалить", "Delete"),
-                    14f, bold = true).apply {
-                    gravity = Gravity.CENTER
-                    setTextColor(Color.WHITE)
-                    background = UiKit.shape(p.red, dp(11).toFloat())
-                    isClickable = true; isFocusable = true
-                    contentDescription = "${entry.name}: " + l("O‘chirish", "Ўчириш", "Удалить", "Delete")
-                    setOnClickListener { confirmUninstall(entry.pkg, entry.name) }
-                }
-                block.addView(delete, LinearLayout.LayoutParams(-1, dp(44)).apply {
-                    topMargin = dp(10)
-                })
-            }
-        }
+        c.addView(issuesContainer)
+        populateIssues()
     }
     val noteWarnBg = if (dark) 0xFF37280D.toInt() else 0xFFFFF0DA.toInt()
     if (!summary.sharedStorageIncluded && summary.mode != ManualScanWorker.MODE_FILES &&
@@ -478,27 +486,36 @@ internal fun MainActivity.scanResultDashboard(c: LinearLayout, summary: DeviceSc
         "APK-файлы в памяти телефона", "View stored APK files"), primary = false) { show("stored_apks") }
     gap(c, 12)
     card(c) { block ->
-        val head = LinearLayout(this).apply {
+        val detailsBody = UiKit.stack(this).apply {
+            visibility = if (scanTechnicalExpanded) View.VISIBLE else View.GONE
+        }
+        gap(detailsBody, 12)
+        info(detailsBody, l("O‘rnatilgan ilovalar", "Ўрнатилган иловалар", "Установленные приложения", "Installed apps"), summary.installedChecked.toString())
+        info(detailsBody, "APK ${l("fayllar", "файллар", "файлов", "files")}", summary.fileApksChecked.toString())
+        info(detailsBody, l("Ma’lum zararli", "Маълум зарарли", "Известные угрозы", "Known malware"), summary.maliciousCount.toString())
+        info(detailsBody, l("Shubhali topilmalar", "Шубҳали топилмалар", "Подозрительные находки", "Suspicious findings"), summary.suspiciousCount.toString())
+        info(detailsBody, l("Noma’lum manbalar", "Номаълум манбалар", "Непроверенные источники", "Unverified sources"), summary.unverifiedSourceCount.toString())
+        info(detailsBody, l("Jami ogohlantirish", "Жами огоҳлантириш", "Всего предупреждений", "Total warnings"), summary.warnings.toString())
+        info(detailsBody, l("Zararli ro‘yxatda yo‘q", "Зарарли рўйхатда йўқ", "Нет в базе угроз", "Not in malware list"), summary.unknown.toString())
+        info(detailsBody, l("O‘tkazib yuborilgan", "Ўтказиб юборилган", "Пропущено", "Skipped"), summary.skipped.toString())
+        lateinit var head: LinearLayout
+        head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             isClickable = true; isFocusable = true
-            setOnClickListener { scanTechnicalExpanded = !scanTechnicalExpanded; render() }
+            setOnClickListener {
+                scanTechnicalExpanded = !scanTechnicalExpanded
+                detailsBody.visibility = if (scanTechnicalExpanded) View.VISIBLE else View.GONE
+                head.removeViewAt(head.childCount - 1)
+                head.addView(UiKit.Icon(this@scanResultDashboard, if (scanTechnicalExpanded) "chevron-up" else "chevron-down", p.muted),
+                    LinearLayout.LayoutParams(dp(20), dp(20)))
+            }
         }
         head.addView(text(l("Texnik tafsilotlar", "Техник тафсилотлар", "Технические сведения", "Technical details"),
             14f, bold = true), LinearLayout.LayoutParams(0, -2, 1f))
         head.addView(UiKit.Icon(this, if (scanTechnicalExpanded) "chevron-up" else "chevron-down", p.muted),
             LinearLayout.LayoutParams(dp(20), dp(20)))
         block.addView(head)
-        if (scanTechnicalExpanded) {
-            gap(block, 12)
-            info(block, l("O‘rnatilgan ilovalar", "Ўрнатилган иловалар", "Установленные приложения", "Installed apps"), summary.installedChecked.toString())
-            info(block, "APK ${l("fayllar", "файллар", "файлов", "files")}", summary.fileApksChecked.toString())
-            info(block, l("Ma’lum zararli", "Маълум зарарли", "Известные угрозы", "Known malware"), summary.maliciousCount.toString())
-            info(block, l("Shubhali topilmalar", "Шубҳали топилмалар", "Подозрительные находки", "Suspicious findings"), summary.suspiciousCount.toString())
-            info(block, l("Noma’lum manbalar", "Номаълум манбалар", "Непроверенные источники", "Unverified sources"), summary.unverifiedSourceCount.toString())
-            info(block, l("Jami ogohlantirish", "Жами огоҳлантириш", "Всего предупреждений", "Total warnings"), summary.warnings.toString())
-            info(block, l("Zararli ro‘yxatda yo‘q", "Зарарли рўйхатда йўқ", "Нет в базе угроз", "Not in malware list"), summary.unknown.toString())
-            info(block, l("O‘tkazib yuborilgan", "Ўтказиб юборилган", "Пропущено", "Skipped"), summary.skipped.toString())
-        }
+        block.addView(detailsBody)
     }
 }
 
@@ -524,16 +541,7 @@ internal fun MainActivity.storedApksPage(c: LinearLayout) {
             "Загружается список APK…", "Loading APK files…"), 15f, muted = true)
         return
     }
-    val entries = storedSnapshot.sortedWith(compareBy<StoredApkStore.Entry> {
-        when {
-            it.verdict == Verdict.MALICIOUS -> 0
-            savedApkShownDangerous(it) -> 1
-            it.verdict == Verdict.SUSPICIOUS -> 2
-            it.reason.startsWith("Overlay permission requested") -> 3
-            it.verdict == Verdict.UNKNOWN -> 4
-            else -> 5
-        }
-    }.thenBy { it.filename.lowercase() })
+    val entries = storedSnapshot
     gap(c, 10)
     add(c, l("Topilgan APK fayllar: ${entries.size}", "Топилган APK файллар: ${entries.size}",
         "Найдено APK: ${entries.size}", "Found APK files: ${entries.size}"), 16f, bold = true)
@@ -555,6 +563,119 @@ internal fun MainActivity.storedApksPage(c: LinearLayout) {
         (entry.verdict == Verdict.SUSPICIOUS || entry.reason.startsWith("Overlay permission requested")) &&
             !savedApkShownDangerous(entry)
     val attentionStoredCount = entries.count(::savedApkNeedsAttention)
+    val list = UiKit.stack(this)
+    fun populate(query: String) {
+        list.removeAllViews()
+        val matches = entries.filter {
+            (storedFilter == "all" ||
+                (storedFilter == "malicious" && savedApkShownDangerous(it)) ||
+                (storedFilter == "risky" && savedApkNeedsAttention(it))) &&
+                (query.isBlank() || it.filename.contains(query, true) ||
+                    it.packageName.contains(query, true) || it.path.contains(query, true))
+        }
+        if (matches.isEmpty()) {
+            add(list, l("APK topilmadi", "APK топилмади",
+                "APK не найдены", "No matching APK files"), 15f, muted = true)
+            return
+        }
+        var shownCount = 0
+        var moreButton: View? = null
+        fun appendBatch() {
+            moreButton?.let { list.removeView(it) }
+            moreButton = null
+            val target = minOf(storedLimit, matches.size)
+            for (idx in shownCount until target) {
+                val entry = matches[idx]
+                card(list) { block ->
+                    val line = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    line.addView(AppIcons.archive(this, entry.path, entry.size, entry.modified))
+                    val labels = UiKit.stack(this).apply { setPadding(dp(10), 0, dp(6), 0) }
+                    labels.addView(text(entry.filename, 15f, bold = true).apply {
+                        maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+                    })
+                    labels.addView(text(entry.path, 11f, muted = true).apply {
+                        maxLines = 2; ellipsize = TextUtils.TruncateAt.MIDDLE
+                    })
+                    val isOverlayReview = entry.reason.startsWith("Overlay permission requested") &&
+                        !savedApkShownDangerous(entry) && entry.verdict != Verdict.MALICIOUS
+                    val isNotScanned = entry.verdict == Verdict.UNKNOWN &&
+                        SplitArchiveScanner.isNotScannedReason(entry.reason)
+                    val status = if (savedApkShownDangerous(entry) && entry.verdict != Verdict.MALICIOUS)
+                        l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
+                        else if (isOverlayReview)
+                        l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
+                        else if (isNotScanned)
+                        l("Tekshirilmagan", "Текширилмаган", "Не проверено", "Not scanned")
+                        else when (entry.verdict) {
+                        Verdict.MALICIOUS -> l("Xavfli — zararli belgi", "Хавфли — зарарли белги",
+                            "Опасный — известная угроза", "Dangerous — known threat")
+                        Verdict.SUSPICIOUS -> l("Shubhali", "Шубҳали", "Подозрительно", "Suspicious")
+                        Verdict.CLEAN -> l("Ishonchli", "Ишончли", "Доверенный", "Trusted")
+                        Verdict.UNKNOWN -> l("Zararli belgi topilmadi", "Зарарли белги топилмади",
+                            "Совпадений с угрозами нет", "No threat match")
+                    }
+                    labels.addView(text(status, 12f, bold = true).apply {
+                        setTextColor(if (savedApkShownDangerous(entry)) p.red else if (isOverlayReview || isNotScanned) p.muted else when (entry.verdict) {
+                            Verdict.MALICIOUS -> p.red
+                            Verdict.SUSPICIOUS -> if (p.bg == 0xFF0A1024.toInt())
+                                0xFFFFB44F.toInt() else 0xFFAD6500.toInt()
+                            Verdict.CLEAN -> p.green
+                            else -> p.muted
+                        })
+                    })
+                    labels.isClickable = true
+                    labels.isFocusable = true
+                    labels.setOnClickListener { showStoredApkDetails(entry) }
+                    line.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                    block.addView(line)
+                    val controls = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    val lookup = TextView(this).apply {
+                        text = l("Fayl kodini ko‘rish", "Файл кодини кўриш", "Код файла", "File ID code")
+                        textSize = 12.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(p.text)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(12), 0, dp(12), 0)
+                        background = UiKit.shape(p.tint, dp(13).toFloat(), p.border, dp(1))
+                        minHeight = dp(48)
+                        isClickable = true; isFocusable = true
+                        setOnClickListener { showStoredApkSha256(entry) }
+                    }
+                    controls.addView(lookup, LinearLayout.LayoutParams(0, dp(48), 1f))
+                    val delete = FrameLayout(this).apply {
+                        background = UiKit.shape(if (p.bg == 0xFF0A1024.toInt())
+                            0xFF451F2A.toInt() else 0xFFFDEEF0.toInt(), dp(13).toFloat(), p.border, dp(1))
+                        isClickable = true; isFocusable = true
+                        contentDescription = l("APK faylni o‘chirish", "APK файлни ўчириш",
+                            "Удалить APK-файл", "Delete APK file") + ": ${entry.filename}"
+                        setOnClickListener { confirmDeleteStoredApk(entry) }
+                    }
+                    delete.addView(UiKit.Icon(this, "trash", p.red),
+                        FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
+                    controls.addView(delete, LinearLayout.LayoutParams(dp(50), dp(48)).apply {
+                        marginStart = dp(8)
+                    })
+                    block.addView(controls)
+                }
+            }
+            shownCount = target
+            if (matches.size > shownCount) {
+                moreButton = button(list,
+                    l("Yana ko‘rsatish", "Яна кўрсатиш", "Показать ещё", "Show more"), primary = false) {
+                    storedLimit += 60
+                    appendBatch()
+                }
+            }
+        }
+        appendBatch()
+    }
     segmentedChoices(c, listOf(
         "all" to l("Barchasi", "Барчаси", "Все", "All"),
         "malicious" to l("Xavfli (${entries.count(::savedApkShownDangerous)})",
@@ -565,7 +686,7 @@ internal fun MainActivity.storedApksPage(c: LinearLayout) {
             "Шубҳали ($attentionStoredCount)",
             "Подозрительные ($attentionStoredCount)",
             "Suspicious ($attentionStoredCount)")),
-        storedFilter, 3) { storedFilter = it; render() }
+        storedFilter, 3) { storedFilter = it; storedLimit = 60; populate(storedQuery) }
     gap(c, 12)
     val search = EditText(this).apply {
         setSingleLine(true)
@@ -579,105 +700,7 @@ internal fun MainActivity.storedApksPage(c: LinearLayout) {
     }
     c.addView(search, LinearLayout.LayoutParams(-1, dp(54)))
     gap(c, 12)
-    val list = UiKit.stack(this)
     c.addView(list)
-    fun populate(query: String) {
-        list.removeAllViews()
-        val matches = entries.filter {
-            (storedFilter == "all" ||
-                (storedFilter == "malicious" && savedApkShownDangerous(it)) ||
-                (storedFilter == "risky" && savedApkNeedsAttention(it))) &&
-                (query.isBlank() || it.filename.contains(query, true) ||
-                    it.packageName.contains(query, true) || it.path.contains(query, true))
-        }
-        for (entry in matches.take(storedLimit)) {
-            card(list) { block ->
-                val line = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                line.addView(AppIcons.archive(this, entry.path, entry.size, entry.modified))
-                val labels = UiKit.stack(this).apply { setPadding(dp(10), 0, dp(6), 0) }
-                labels.addView(text(entry.filename, 15f, bold = true).apply {
-                    maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-                })
-                labels.addView(text(entry.path, 11f, muted = true).apply {
-                    maxLines = 2; ellipsize = TextUtils.TruncateAt.MIDDLE
-                })
-                val isOverlayReview = entry.reason.startsWith("Overlay permission requested") &&
-                    !savedApkShownDangerous(entry) && entry.verdict != Verdict.MALICIOUS
-                val isNotScanned = entry.verdict == Verdict.UNKNOWN &&
-                    SplitArchiveScanner.isNotScannedReason(entry.reason)
-                val status = if (savedApkShownDangerous(entry) && entry.verdict != Verdict.MALICIOUS)
-                    l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
-                    else if (isOverlayReview)
-                    l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
-                    else if (isNotScanned)
-                    l("Tekshirilmagan", "Текширилмаган", "Не проверено", "Not scanned")
-                    else when (entry.verdict) {
-                    Verdict.MALICIOUS -> l("Xavfli — zararli belgi", "Хавфли — зарарли белги",
-                        "Опасный — известная угроза", "Dangerous — known threat")
-                    Verdict.SUSPICIOUS -> l("Shubhali", "Шубҳали", "Подозрительно", "Suspicious")
-                    Verdict.CLEAN -> l("Ishonchli", "Ишончли", "Доверенный", "Trusted")
-                    Verdict.UNKNOWN -> l("Zararli belgi topilmadi", "Зарарли белги топилмади",
-                        "Совпадений с угрозами нет", "No threat match")
-                }
-                labels.addView(text(status, 12f, bold = true).apply {
-                    setTextColor(if (savedApkShownDangerous(entry)) p.red else if (isOverlayReview || isNotScanned) p.muted else when (entry.verdict) {
-                        Verdict.MALICIOUS -> p.red
-                        Verdict.SUSPICIOUS -> if (p.bg == 0xFF0A1024.toInt())
-                            0xFFFFB44F.toInt() else 0xFFAD6500.toInt()
-                        Verdict.CLEAN -> p.green
-                        else -> p.muted
-                    })
-                })
-                labels.isClickable = true
-                labels.isFocusable = true
-                labels.setOnClickListener { showStoredApkDetails(entry) }
-                line.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-                block.addView(line)
-                val controls = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                    setPadding(0, dp(8), 0, 0)
-                }
-                val lookup = TextView(this).apply {
-                    text = l("Fayl kodini ko‘rish", "Файл кодини кўриш", "Код файла", "File ID code")
-                    textSize = 12.5f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(p.text)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(12), 0, dp(12), 0)
-                    background = UiKit.shape(p.tint, dp(13).toFloat(), p.border, dp(1))
-                    minHeight = dp(48)
-                    isClickable = true; isFocusable = true
-                    setOnClickListener { showStoredApkSha256(entry) }
-                }
-                controls.addView(lookup, LinearLayout.LayoutParams(0, dp(48), 1f))
-                val delete = FrameLayout(this).apply {
-                    background = UiKit.shape(if (p.bg == 0xFF0A1024.toInt())
-                        0xFF451F2A.toInt() else 0xFFFDEEF0.toInt(), dp(13).toFloat(), p.border, dp(1))
-                    isClickable = true; isFocusable = true
-                    contentDescription = l("APK faylni o‘chirish", "APK файлни ўчириш",
-                        "Удалить APK-файл", "Delete APK file") + ": ${entry.filename}"
-                    setOnClickListener { confirmDeleteStoredApk(entry) }
-                }
-                delete.addView(UiKit.Icon(this, "trash", p.red),
-                    FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
-                controls.addView(delete, LinearLayout.LayoutParams(dp(50), dp(48)).apply {
-                    marginStart = dp(8)
-                })
-                block.addView(controls)
-            }
-        }
-        if (matches.isEmpty()) add(list, l("APK topilmadi", "APK топилмади",
-            "APK не найдены", "No matching APK files"), 15f, muted = true)
-        if (matches.size > storedLimit) button(list,
-            l("Yana ko‘rsatish", "Яна кўрсатиш", "Показать ещё", "Show more"), primary = false) {
-            storedLimit += 60
-            populate(storedQuery)
-        }
-    }
     populate(storedQuery)
     // Debounce search redraws so rapid typing does not rebuild 60 cards and spawn APK icon reads per keystroke.
     search.addTextChangedListener(object : TextWatcher {

@@ -6,6 +6,6 @@ import uz.qalqon.app.ai.SensitivityProfile
 internal fun SensitivityProfile.label(localize: (String, String, String, String) -> String): String =
     when (this) {
         SensitivityProfile.STRICT -> localize("Minimal", "Минимал", "Минимальная", "Minimal")
-        SensitivityProfile.BALANCED -> localize("Muvozanatli", "Мувозанатли", "Сбалансированная", "Balanced")
+        SensitivityProfile.BALANCED -> localize("Muvozanatli", "Мувозанатли", "Баланс", "Balanced")
         SensitivityProfile.DEFAULT -> localize("Qat’iy", "Қатъий", "Строгая", "Strict")
     }

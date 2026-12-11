@@ -80,6 +80,43 @@ private fun MainActivity.loadHistoryMetaOffMainThread(pkgs: Set<String>) {
     }, "QALQON-HistoryMeta").start()
 }
 
+private val OLD_WARNING_COUNT_RE = Regex("""warnings\s+(\d+)""")
+private val SCAN_KINDS = setOf("SCAN_DONE", "SCAN_PARTIAL", "SCAN_WARNINGS", "SCAN_THREATS")
+private val SCAN_SOURCES = setOf("Device scan", "Background app scan")
+private val WEB_SOURCES = setOf("Quad9 DNS VPN", "QALQON DNS allowlist", "QALQON VPN app allowlist", "AI Phishing Shield")
+private val CHECK_RESOLVED_KINDS = setOf(
+    HistoryEventPolicy.ResolvedKind.APP_OFFICIAL_CLEAN,
+    HistoryEventPolicy.ResolvedKind.APK_CHECKED,
+    HistoryEventPolicy.ResolvedKind.CLEAN
+)
+private val WARNING_RESOLVED_KINDS = setOf(
+    HistoryEventPolicy.ResolvedKind.MALICIOUS,
+    HistoryEventPolicy.ResolvedKind.HIGH_RISK,
+    HistoryEventPolicy.ResolvedKind.SUSPICIOUS,
+    HistoryEventPolicy.ResolvedKind.APP_REVIEW,
+    HistoryEventPolicy.ResolvedKind.APP_UNVERIFIED,
+    HistoryEventPolicy.ResolvedKind.APP_SCAN_FAILED
+)
+private val APP_EVENT_KINDS = setOf(
+    HistoryEventPolicy.ResolvedKind.APP_OFFICIAL_CLEAN,
+    HistoryEventPolicy.ResolvedKind.APP_REVIEW,
+    HistoryEventPolicy.ResolvedKind.APP_UNVERIFIED,
+    HistoryEventPolicy.ResolvedKind.APP_SCAN_FAILED,
+    HistoryEventPolicy.ResolvedKind.MALICIOUS,
+    HistoryEventPolicy.ResolvedKind.HIGH_RISK,
+    HistoryEventPolicy.ResolvedKind.SUSPICIOUS,
+    HistoryEventPolicy.ResolvedKind.CLEAN
+)
+private val DANGER_RESOLVED_KINDS = setOf(
+    HistoryEventPolicy.ResolvedKind.MALICIOUS,
+    HistoryEventPolicy.ResolvedKind.HIGH_RISK
+)
+private val ERROR_KINDS = setOf("ERROR", "UPDATE_FAILED", "DNS_DISABLED", "DNS_ERROR")
+private val WARNING_KINDS = setOf("SUSPICIOUS", "MALICIOUS", "UNVERIFIED")
+private val POSITIVE_KINDS = setOf("SCAN_DONE", "CLEAN")
+private val SYNC_KINDS = setOf("UPDATED", "RESUMED")
+private val REVIEW_KINDS = setOf("MALICIOUS", "SUSPICIOUS", "UNVERIFIED")
+
 /** Local protection activity timeline screen. */
 internal fun MainActivity.history(c: LinearLayout) {
     val activity = this
@@ -90,6 +127,8 @@ internal fun MainActivity.history(c: LinearLayout) {
     gap(c, 16)
     val rawEvents = History.all(this)
     val snapshotByPkg = appsSnapshot?.associateBy { it.pkg }.orEmpty()
+    val timeFormatter = SimpleDateFormat("HH:mm", Locale.getDefault())
+    val dateTimeFormatter = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
     fun metaFor(source: String): HistoryEventPolicy.AppMetadata? {
         historyMetaCache[source]?.let { return it }
         val entry = snapshotByPkg[source] ?: return null
@@ -130,56 +169,32 @@ internal fun MainActivity.history(c: LinearLayout) {
         val source = event.optString("title")
         val detail = event.optString("detail")
         val installer = source == "Installer"
-        val isScan = kind in setOf("SCAN_DONE", "SCAN_PARTIAL", "SCAN_WARNINGS", "SCAN_THREATS") ||
-            source == "Device scan" || source == "Background app scan"
+        val isScan = kind in SCAN_KINDS ||
+            source in SCAN_SOURCES
         // Also correct history imported from 0.6.4, which recorded scans
         // with nonzero warnings under the clean-looking SCAN_DONE kind.
-        val oldWarningCount = Regex("""warnings\s+(\d+)""").find(detail)
+        val oldWarningCount = OLD_WARNING_COUNT_RE.find(detail)
             ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-        val scanAttention = kind in setOf("SCAN_WARNINGS", "SCAN_THREATS") ||
+        val scanAttention = kind == "SCAN_WARNINGS" || kind == "SCAN_THREATS" ||
             (isScan && oldWarningCount > 0)
         val legacyCompletedDetailed = source == "Detailed scan" && kind == "SCAN_PARTIAL" &&
             !detail.startsWith("Skipped:") && !detail.contains("cancelled true")
-        val isWeb = source == "Quad9 DNS VPN" || source == "QALQON DNS allowlist" ||
-            source == "QALQON VPN app allowlist" || source == "AI Phishing Shield"
+        val isWeb = source in WEB_SOURCES
         val resolvedKind = resolved.kind
-        val isAppEvent = resolvedKind in setOf(
-            HistoryEventPolicy.ResolvedKind.APP_OFFICIAL_CLEAN,
-            HistoryEventPolicy.ResolvedKind.APP_REVIEW,
-            HistoryEventPolicy.ResolvedKind.APP_UNVERIFIED,
-            HistoryEventPolicy.ResolvedKind.APP_SCAN_FAILED,
-            HistoryEventPolicy.ResolvedKind.MALICIOUS,
-            HistoryEventPolicy.ResolvedKind.HIGH_RISK,
-            HistoryEventPolicy.ResolvedKind.SUSPICIOUS,
-            HistoryEventPolicy.ResolvedKind.CLEAN
-        )
-        val isDanger = resolvedKind in setOf(
-            HistoryEventPolicy.ResolvedKind.MALICIOUS,
-            HistoryEventPolicy.ResolvedKind.HIGH_RISK
-        ) || (isScan && kind == "SCAN_THREATS")
+        val isAppEvent = resolvedKind in APP_EVENT_KINDS
+        val isDanger = resolvedKind in DANGER_RESOLVED_KINDS || (isScan && kind == "SCAN_THREATS")
         val icon = when {
-            resolvedKind in setOf(
-                HistoryEventPolicy.ResolvedKind.APP_OFFICIAL_CLEAN,
-                HistoryEventPolicy.ResolvedKind.APK_CHECKED,
-                HistoryEventPolicy.ResolvedKind.CLEAN
-            ) -> "check"
-            resolvedKind in setOf(
-                HistoryEventPolicy.ResolvedKind.MALICIOUS,
-                HistoryEventPolicy.ResolvedKind.HIGH_RISK,
-                HistoryEventPolicy.ResolvedKind.SUSPICIOUS,
-                HistoryEventPolicy.ResolvedKind.APP_REVIEW,
-                HistoryEventPolicy.ResolvedKind.APP_UNVERIFIED,
-                HistoryEventPolicy.ResolvedKind.APP_SCAN_FAILED
-            ) -> "warning"
+            resolvedKind in CHECK_RESOLVED_KINDS -> "check"
+            resolvedKind in WARNING_RESOLVED_KINDS -> "warning"
             scanAttention || (kind == "SCAN_PARTIAL" && !legacyCompletedDetailed) -> "warning"
             kind == "APP_REMOVED" -> "trash"
             kind == "AI_BLOCKED" -> "warning"
-            kind in setOf("SCAN_DONE", "CLEAN") || legacyCompletedDetailed -> "check"
-            kind in setOf("UPDATED", "RESUMED") -> "sync"
+            kind in POSITIVE_KINDS || legacyCompletedDetailed -> "check"
+            kind in SYNC_KINDS -> "sync"
             installer -> "shield"
             isWeb -> "globe"
-            kind in setOf("ERROR", "UPDATE_FAILED", "DNS_DISABLED", "DNS_ERROR") -> "warning"
-            kind in setOf("SUSPICIOUS", "MALICIOUS", "UNVERIFIED") -> "warning"
+            kind in ERROR_KINDS -> "warning"
+            kind in WARNING_KINDS -> "warning"
             else -> "shield"
         }
         val genericApkLabel = resolved.displayTitle == "Selected APK" || resolved.displayTitle == "Selected file"
@@ -250,7 +265,7 @@ internal fun MainActivity.history(c: LinearLayout) {
             kind == "UPDATE_FAILED" ->
                 l("Ro‘yxatlarni yangilab bo‘lmadi", "Рўйхатларни янгилаб бўлмади",
                     "Не удалось обновить списки", "List update failed")
-            kind in setOf("ERROR", "DNS_DISABLED", "DNS_ERROR") ->
+            kind in ERROR_KINDS ->
                 l("Himoya holatini tekshiring", "Ҳимоя ҳолатини текширинг", "Проверьте защиту", "Check protection status")
             kind == "APP_REMOVED" -> l("Ilova o‘chirildi", "Илова ўчирилди", "Приложение удалено", "App removed")
             else -> resolved.displayTitle.ifBlank { l("Hodisa", "Ҳодиса", "Событие", "Event") }
@@ -347,17 +362,17 @@ internal fun MainActivity.history(c: LinearLayout) {
                     "$removedLabel • $removedText"
                 } else removedText
             }
-            kind in setOf("MALICIOUS", "SUSPICIOUS", "UNVERIFIED") -> l("Natijani tekshiring",
+            kind in REVIEW_KINDS -> l("Natijani tekshiring",
                 "Натижани текширинг", "Проверьте результат", "Review this finding")
             else -> l("Himoya holati qayd etildi", "Ҳимоя ҳолати сақланди",
                 "Состояние защиты сохранено", "Protection event recorded")
         }
         val eventTime = event.optLong("time")
         val timestamp = if (eventTime > 0L) {
-            val formatted = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(eventTime))
+            val formatted = timeFormatter.format(Date(eventTime))
             if (DateUtils.isToday(eventTime))
                 l("Bugun, ", "Бугун, ", "Сегодня, ", "Today, ") + formatted
-            else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(eventTime))
+            else dateTimeFormatter.format(Date(eventTime))
         } else ""
         val dialogMessage = buildString {
             append(description)

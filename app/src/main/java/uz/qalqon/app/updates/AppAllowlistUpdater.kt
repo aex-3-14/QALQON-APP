@@ -10,6 +10,7 @@ import java.io.File
 import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
 /** Updatable list of additional browser/messenger package names for local DNS-only VPN routing.
@@ -19,8 +20,23 @@ object AppAllowlistUpdater {
     private const val SOURCE = "https://raw.githubusercontent.com/aex-3-14/QALQON-Allowlist/main/app-allowlist.txt"
     private const val MAX_BYTES = 500_000
     private val lock = Any()
+    private val preloadStarted = AtomicBoolean(false)
     @Volatile private var cache: Set<String>? = null
     @Volatile private var cacheValid: Boolean = false
+    fun preloadAsync(c: Context) {
+        if (cache != null || !preloadStarted.compareAndSet(false, true)) return
+        val appCtx = c.applicationContext
+        Thread({
+            try {
+                runCatching { active(appCtx) }
+            } finally {
+                if (cache == null) preloadStarted.set(false)
+            }
+        }, "QALQON-AppAllowlistPreload").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
+    }
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("qalqon_app_allowlist", Context.MODE_PRIVATE)
     private fun file(c: Context) = File(c.applicationContext.filesDir, "vpn-app-allowlist.txt")
     fun count(c: Context) = active(c).size

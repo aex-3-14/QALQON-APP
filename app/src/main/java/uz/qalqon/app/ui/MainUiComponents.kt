@@ -22,6 +22,12 @@ import android.widget.TextView
 import java.util.Locale
 
 /** Shared native View components and dialog styling helpers for MainActivity screens. */
+private val CATEGORY_COLORED_KEYS = setOf("malicious", "risky", "play")
+private val DESTRUCTIVE_KEYWORDS = listOf(
+    "delete", "remove", "uninstall", "turn off", "pause",
+    "удал", "отключ", "выключ", "приостанов", "o‘chir", "ўчир",
+    "to‘xtat", "тўхтат"
+)
 internal fun MainActivity.row(
     parent: LinearLayout,
     icon: String,
@@ -266,7 +272,7 @@ internal fun MainActivity.segmentedChoices(
                 fun select(key: String) {
                     val active = key == value
                     isSelected = active
-                    setTextColor(if (active || value in setOf("malicious", "risky", "play")) categoryColor else p.muted)
+                    setTextColor(if (active || value in CATEGORY_COLORED_KEYS) categoryColor else p.muted)
                     background = RippleDrawable(ColorStateList.valueOf(0x336BA1FF),
                         UiKit.shape(if (active) p.card else Color.TRANSPARENT, dp(17).toFloat(),
                             if (active) p.border else null, dp(1)), null)
@@ -321,9 +327,7 @@ internal fun MainActivity.styleDialog(dialog: AlertDialog) {
             for (item in buttons) {
                 item.filterTouchesWhenObscured = true
                 val label = item.text.toString().lowercase(Locale.ROOT)
-                val destructive = listOf("delete", "remove", "uninstall", "turn off", "pause",
-                    "удал", "отключ", "выключ", "приостанов", "o‘chir", "ўчир",
-                    "to‘xtat", "тўхтат").any { it in label }
+                val destructive = DESTRUCTIVE_KEYWORDS.any { it in label }
                 val mainAction = item === dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 val filled = mainAction || destructive
                 (item.parent as? ViewGroup)?.removeView(item)

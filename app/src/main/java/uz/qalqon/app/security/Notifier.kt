@@ -20,10 +20,15 @@ object Notifier {
     const val THREAT_ID = 5
     const val AI_BLOCK_ID = 6
     const val UNOFFICIAL_UPDATE_ID = 7
+    @Volatile private var channelsCreated = false
+    @Volatile private var lastStatusSignature: String? = null
     private fun manager(c: Context) = c.getSystemService(NotificationManager::class.java)
     fun setup(c: Context) {
-        manager(c).createNotificationChannel(NotificationChannel(CHANNEL, "QALQON security", NotificationManager.IMPORTANCE_HIGH))
-        manager(c).createNotificationChannel(NotificationChannel(STATUS_CHANNEL, "QALQON protection status", NotificationManager.IMPORTANCE_LOW))
+        if (channelsCreated) return
+        val mgr = manager(c)
+        mgr.createNotificationChannel(NotificationChannel(CHANNEL, "QALQON security", NotificationManager.IMPORTANCE_HIGH))
+        mgr.createNotificationChannel(NotificationChannel(STATUS_CHANNEL, "QALQON protection status", NotificationManager.IMPORTANCE_LOW))
+        channelsCreated = true
     }
     fun show(c: Context, title: String, message: String, id: Int, ongoing: Boolean = false, destination: String? = null) {
         if (Build.VERSION.SDK_INT >= 33 && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -104,18 +109,22 @@ object Notifier {
                 else -> "O‘rnatish himoyasi o‘chiq · ruxsatlarni tekshiring"
             }
         }
+        val lang = uz.qalqon.app.core.Prefs.language(c)
+        val title = "QALQON • " + when (lang) {
+            "ru" -> "Состояние защиты"
+            "uzc" -> "Ҳимоя ҳолати"
+            "en" -> "Protection status"
+            else -> "Himoya holati"
+        }
+        val signature = "$lang|$websiteDown|$title|$message"
+        if (signature == lastStatusSignature) return
         val click = PendingIntent.getActivity(c, 77, Intent(c, MainActivity::class.java).apply {
             if (websiteDown) putExtra("qalqon_destination", "dns")
         },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         val note = Notification.Builder(c, STATUS_CHANNEL)
             .setSmallIcon(R.drawable.ic_shield)
-            .setContentTitle("QALQON • " + when (uz.qalqon.app.core.Prefs.language(c)) {
-                "ru" -> "Состояние защиты"
-                "uzc" -> "Ҳимоя ҳолати"
-                "en" -> "Protection status"
-                else -> "Himoya holati"
-            })
+            .setContentTitle(title)
             .setContentText(message)
             .setContentIntent(click)
             .setOngoing(true)
@@ -124,6 +133,10 @@ object Notifier {
             .setCategory(Notification.CATEGORY_STATUS)
             .build()
         manager(c).notify(STATUS_ID, note)
+        lastStatusSignature = signature
     }
-    fun cancel(c: Context, id: Int) { manager(c).cancel(id) }
+    fun cancel(c: Context, id: Int) {
+        if (id == STATUS_ID) lastStatusSignature = null
+        manager(c).cancel(id)
+    }
 }

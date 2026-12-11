@@ -10,6 +10,7 @@ import java.io.File
 import java.net.Proxy
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
 /** Original QALQON implementation; does not embed code from the public AGPL example repo.
@@ -19,7 +20,22 @@ object AllowlistUpdater {
     private const val SOURCE = "https://raw.githubusercontent.com/aex-3-14/QALQON-Allowlist/main/allowlist.txt"
     private const val MAX_BYTES = 1_500_000
     private val lock = Any()
+    private val preloadStarted = AtomicBoolean(false)
     @Volatile private var cache: Set<String>? = null
+    fun preloadAsync(c: Context) {
+        if (cache != null || !preloadStarted.compareAndSet(false, true)) return
+        val appCtx = c.applicationContext
+        Thread({
+            try {
+                runCatching { active(appCtx) }
+            } finally {
+                if (cache == null) preloadStarted.set(false)
+            }
+        }, "QALQON-AllowlistPreload").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
+    }
     private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("qalqon_allowlist", Context.MODE_PRIVATE)
     private fun file(c: Context) = File(c.applicationContext.filesDir, "dns-allowlist.txt")
     fun count(c: Context) = active(c).size

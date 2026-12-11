@@ -74,6 +74,9 @@ internal object BrowserUrlPolicy {
     fun isSupportedBrowser(packageName: String?): Boolean =
         !packageName.isNullOrEmpty() && packageName in BrowserPackages.supported && packageName in URL_BAR_VIEW_IDS
 
+    fun supportedBrowsers(): Set<String> =
+        URL_BAR_VIEW_IDS.keys.filterTo(LinkedHashSet()) { it in BrowserPackages.supported }
+
     fun isBrowserGuardActive(
         accepted: Boolean,
         guardEnabled: Boolean,

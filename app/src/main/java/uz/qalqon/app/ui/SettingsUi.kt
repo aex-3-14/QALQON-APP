@@ -489,12 +489,13 @@ internal fun MainActivity.updateSettings(c: LinearLayout) {
         info(block, l("Saytlar ro‘yxati", "Сайтлар рўйхати", "Список сайтов", "Website list"),
             if (AllowlistUpdater.count(this) > 0) l("Yangilangan", "Янгиланган", "Обновлён", "Updated")
             else l("Yuklanmagan", "Юкланмаган", "Не загружен", "Not downloaded"))
+        val appAllowlistCount = AppAllowlistUpdater.count(this)
         info(block, l("Himoyalangan ilovalar ro‘yxati", "Ҳимояланган иловалар рўйхати",
             "Список защищённых приложений", "Protected apps list"),
             "${ProtectedPackages.supported(AppAllowlistUpdater.active(this)).size} (" +
-                (if (AppAllowlistUpdater.count(this) > 0) l("${AppAllowlistUpdater.count(this)} onlayn",
-                    "${AppAllowlistUpdater.count(this)} онлайн", "${AppAllowlistUpdater.count(this)} онлайн",
-                    "${AppAllowlistUpdater.count(this)} online")
+                (if (appAllowlistCount > 0) l("$appAllowlistCount onlayn",
+                    "$appAllowlistCount онлайн", "$appAllowlistCount онлайн",
+                    "$appAllowlistCount online")
                 else l("ichki ro‘yxat", "ички рўйхат", "встроенный", "built-in")) + ")")
         fun updateDate(time: Long): String = if (time > 0L)
             DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(time))

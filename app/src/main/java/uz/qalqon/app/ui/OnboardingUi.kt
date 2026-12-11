@@ -20,6 +20,7 @@ import uz.qalqon.app.updates.ThreatUpdater
 
 /** Welcome consent, legal notices, and initial 4-step permissions setup screens. */
 internal fun MainActivity.consent() {
+    refreshUiCache()
     preConsentSubpage = null
     val (_, c) = UiKit.page(this)
     gap(c, 18)
@@ -114,6 +115,7 @@ internal fun MainActivity.consent() {
 }
 
 internal fun MainActivity.showLegalBeforeConsent() {
+    refreshUiCache()
     preConsentSubpage = "legal"
     val (_, content) = UiKit.page(this)
     legalContent(content, beforeConsent = true)

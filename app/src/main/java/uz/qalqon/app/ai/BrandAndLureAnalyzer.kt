@@ -16,7 +16,7 @@ internal class BrandAndLureAnalyzer private constructor(
     private val allOfficialDomains: Set<String>,
     private val tokenToEntries: Map<String, List<BrandEntry>>,
     private val substrAliasToEntries: Map<String, List<BrandEntry>>,
-    private val substrRegex: Regex?,
+    private val substrBuckets: HashMap<Int, Array<String>>,
     private val fuzzyAliasesByLen: Map<Int, List<FuzzyAlias>>
 ) {
     data class BrandEntry(
@@ -125,20 +125,25 @@ internal class BrandAndLureAnalyzer private constructor(
             }
         }
 
-        // 2. Single compiled regex scan for non-boundary substring matches (len > 3)
-        if (text.isNotEmpty() && substrRegex != null) {
-            for (m in substrRegex.findAll(text)) {
-                val alias = m.groupValues[1]
-                val start = m.range.first
-                val list = substrAliasToEntries[alias] ?: continue
-                for (entry in list) {
-                    if (isOfficialForEntry(entry, regDom, icannRegDom, isPrivateSuffix, isSharedHosting)) continue
-                    if (entry.excludeSubstr.isNotEmpty() && entry.excludeSubstr.any { ex -> text.startsWith(ex, start) }) {
-                        continue
+        // 2. Prefix-bucketed scan for non-boundary substring matches (len > 3)
+        if (text.length >= 4 && substrBuckets.isNotEmpty()) {
+            val lastStart = text.length - 4
+            for (start in 0..lastStart) {
+                val key = (text[start].code shl 16) or text[start + 1].code
+                val bucket = substrBuckets[key] ?: continue
+                for (alias in bucket) {
+                    if (!text.startsWith(alias, start)) continue
+                    val list = substrAliasToEntries[alias] ?: break
+                    for (entry in list) {
+                        if (isOfficialForEntry(entry, regDom, icannRegDom, isPrivateSuffix, isSharedHosting)) continue
+                        if (entry.excludeSubstr.isNotEmpty() && entry.excludeSubstr.any { ex -> text.startsWith(ex, start) }) {
+                            continue
+                        }
+                        if (matchedIds.add(entry.idx)) {
+                            matchedPairs.add(entry to alias)
+                        }
                     }
-                    if (matchedIds.add(entry.idx)) {
-                        matchedPairs.add(entry to alias)
-                    }
+                    break
                 }
             }
         }
@@ -1135,17 +1140,24 @@ internal class BrandAndLureAnalyzer private constructor(
                 }
             }
 
-            val substrRegex = if (substrAliases.isNotEmpty()) {
-                val ordered = substrAliases.sortedByDescending { it.length }
-                Regex("(?=(" + ordered.joinToString("|") { Regex.escape(it) } + "))")
-            } else null
+            val substrBuckets = HashMap<Int, Array<String>>(256)
+            if (substrAliases.isNotEmpty()) {
+                val grouped = HashMap<Int, ArrayList<String>>(256)
+                for (alias in substrAliases.sortedByDescending { it.length }) {
+                    val key = (alias[0].code shl 16) or alias[1].code
+                    grouped.getOrPut(key) { ArrayList(4) }.add(alias)
+                }
+                for ((key, list) in grouped) {
+                    substrBuckets[key] = list.toTypedArray()
+                }
+            }
 
             return BrandAndLureAnalyzer(
                 entries = entries,
                 allOfficialDomains = allOfficial,
                 tokenToEntries = tokenToEntries,
                 substrAliasToEntries = substrAliasToEntries,
-                substrRegex = substrRegex,
+                substrBuckets = substrBuckets,
                 fuzzyAliasesByLen = fuzzyByLen
             )
         }

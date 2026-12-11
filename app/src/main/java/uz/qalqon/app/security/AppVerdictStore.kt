@@ -13,6 +13,8 @@ import org.json.JSONObject
 object AppVerdictStore {
     private const val PREFS = "installed_app_report"
     private const val KEY = "apps_v2"
+    @Volatile private var cachedRaw: String? = null
+    @Volatile private var cachedList: List<Entry> = emptyList()
     data class InstallSourceSnapshot(
         val installing: String?,
         val initiating: String?,
@@ -164,6 +166,17 @@ object AppVerdictStore {
         prefs(c).edit().putString(KEY, data.toString()).commit()
     }
 
+    @Synchronized fun removeAll(c: Context, pkgs: Collection<String>) {
+        if (pkgs.isEmpty()) return
+        val drop = if (pkgs is Set<String>) pkgs else pkgs.toHashSet()
+        val current = load(c)
+        val remaining = current.filter { it.pkg !in drop }
+        if (remaining.size == current.size) return
+        val data = JSONArray()
+        remaining.forEach { data.put(json(it)) }
+        prefs(c).edit().putString(KEY, data.toString()).commit()
+    }
+
     @Synchronized fun put(c: Context, entry: Entry): Boolean {
         val items = load(c).filter { it.pkg != entry.pkg }.toMutableList()
         items.add(entry)
@@ -173,8 +186,16 @@ object AppVerdictStore {
         return prefs(c).edit().putString(KEY, data.toString()).commit()
     }
     @Synchronized fun load(c: Context): List<Entry> {
-        val raw = prefs(c).getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        val raw = prefs(c).getString(KEY, null) ?: run {
+            cachedRaw = null
+            cachedList = emptyList()
+            return emptyList()
+        }
+        val prevRaw = cachedRaw
+        if (raw === prevRaw || raw == prevRaw) {
+            return cachedList
+        }
+        val parsed = runCatching {
             val array = JSONArray(raw)
             (0 until minOf(array.length(), 2000)).mapNotNull { i ->
                 runCatching {
@@ -190,6 +211,9 @@ object AppVerdictStore {
                 }.getOrNull()
             }
         }.getOrDefault(emptyList())
+        cachedRaw = raw
+        cachedList = parsed
+        return parsed
     }
     /** Single PackageManager fetch instead of an IPC call per result on the UI thread. */
     fun loadFresh(c: Context): List<Entry> {

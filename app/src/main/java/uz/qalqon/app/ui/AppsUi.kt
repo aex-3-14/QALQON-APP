@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,6 +34,31 @@ import java.text.DateFormat
 import java.util.Date
 
 /** Installed-apps results screen, finding localization, SHA-256 inspection, and uninstall flow. */
+internal val APP_RANK_COMPARATOR = compareBy<AppVerdictStore.Entry> {
+    when {
+        it.verdict == Verdict.MALICIOUS -> 0
+        it.group == "malicious" -> 1
+        it.group == "suspicious" -> 2
+        it.group == "risky" -> 3
+        it.group == "review" -> 4
+        it.group == "unknown" -> 5
+        it.group == "play" -> 6
+        it.group == "trusted" -> 7
+        else -> 8
+    }
+}.thenBy { it.name.lowercase() }
+
+internal val STORED_APK_RANK_COMPARATOR = compareBy<StoredApkStore.Entry> {
+    when {
+        it.verdict == Verdict.MALICIOUS -> 0
+        it.verdict == Verdict.SUSPICIOUS && it.reason.startsWith("High-risk:") -> 1
+        it.verdict == Verdict.SUSPICIOUS -> 2
+        it.reason.startsWith("Overlay permission requested") -> 3
+        it.verdict == Verdict.UNKNOWN -> 4
+        else -> 5
+    }
+}.thenBy { it.filename.lowercase() }
+
 internal fun MainActivity.loadAppsOffMainThread() {
     if (appsLoading) return
     appsLoading = true
@@ -44,8 +70,8 @@ internal fun MainActivity.loadAppsOffMainThread() {
         // Reconcile stored verdicts and shield severity with currently installed apps/APKs
         // so apps removed outside QALQON immediately clear stale RED/ORANGE shield states.
         runCatching { ProtectionStatus.reconcileWithDevice(context, broadcastIfChanged = false) }
-        val result = runCatching { AppVerdictStore.loadFresh(context) }
-        val saved = runCatching { StoredApkStore.load(context) }
+        val result = runCatching { AppVerdictStore.loadFresh(context).sortedWith(APP_RANK_COMPARATOR) }
+        val saved = runCatching { StoredApkStore.load(context).sortedWith(STORED_APK_RANK_COMPARATOR) }
         runOnUiThread {
             if (serial != appsLoadSerial || isFinishing || isDestroyed) return@runOnUiThread
             appsLoading = false
@@ -82,19 +108,7 @@ internal fun MainActivity.appsPage(c: LinearLayout) {
             "Загружается список приложений…", "Loading installed apps…"), 15f, muted = true)
         return
     }
-    val ranked = report.sortedWith(compareBy<AppVerdictStore.Entry> {
-        when {
-            it.verdict == Verdict.MALICIOUS -> 0
-            it.group == "malicious" -> 1
-            it.group == "suspicious" -> 2
-            it.group == "risky" -> 3
-            it.group == "review" -> 4
-            it.group == "unknown" -> 5
-            it.group == "play" -> 6
-            it.group == "trusted" -> 7
-            else -> 8
-        }
-    }.thenBy { it.name.lowercase() })
+    val ranked = report
     val last = AppVerdictStore.completedAt(this)
     add(c, if (last == 0L) l("Hali tekshiruv bo‘lmagan", "Ҳали текширув бўлмаган",
             "Сканирование ещё не завершалось", "No completed scan yet")
@@ -116,119 +130,138 @@ internal fun MainActivity.appsPage(c: LinearLayout) {
         "risky" to l("Shubhali ($suspiciousApps)", "Шубҳали ($suspiciousApps)",
             "Подозрительные ($suspiciousApps)", "Suspicious ($suspiciousApps)"),
         "play" to l("Rasmiy do‘kon", "Расмий дўкон", "Официальный магазин", "Official store"))
-    segmentedChoices(c, options, appsFilter, 2) { appsFilter = it; appsLimit = 30; render() }
-    gap(c, 12)
-    val visible = ranked.filter { when (appsFilter) {
-        "malicious" -> it.group == "malicious"
-        "risky" -> it.group == "risky" || it.group == "suspicious" || it.group == "review"
-        "play" -> it.group == "trusted" || it.group == "play"
-        else -> true
-    } }
-    add(c, l("Ilovalar: ", "Иловалар: ", "Приложений: ", "Apps: ") + visible.size,
-        15f, bold = true)
-    if (visible.isEmpty()) {
-        gap(c)
-        add(c, if (ranked.isEmpty() && AppVerdictStore.completedAt(this) > 0L)
-            l("Ma’lumotlar eskirgan. Qayta tekshiring.", "Маълумотлар эскирган. Қайта текширинг.",
-                "Результаты устарели. Запустите проверку снова.", "Results are outdated. Rescan apps.")
-        else if (ranked.isEmpty()) l("Natijalar uchun tekshiruvni boshlang.",
-            "Натижалар учун текширувни бошланг.", "Запустите проверку для получения результатов.",
-            "Run a device scan to populate the results.")
-        else l("Bu toifada ilovalar yo‘q", "Бу тоифада иловалар йўқ",
-            "Нет приложений в этой категории", "No apps in this category"), 14f, muted = true)
-    }
-    for (app in visible.take(appsLimit)) {
-        val badgeText = when (app.group) {
-            "malicious" -> if (app.verdict == Verdict.MALICIOUS)
-                l("Ma’lum zararli ilova", "Маълум зарарли илова", "Известная угроза", "Known threat")
-            else l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
-            "suspicious" -> if (app.reason.startsWith("Unverified app store:"))
-                l("Tasdiqlanmagan do‘kon", "Тасдиқланмаган дўкон",
-                    "Неподтверждённый магазин", "Unverified app store")
-            else l("Shubhali", "Шубҳали", "Подозрительное", "Suspicious")
-            "review" -> l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
-            "trusted" -> l("Ishonchli", "Ишончли", "Доверенное", "Trusted")
-            "play" -> if (!app.inspected)
-                l("Rasmiy do‘kon • tekshirib bo‘lmadi", "Расмий дўкон • текшириб бўлмади",
-                    "Официальный магазин • не проверено", "Official store • not verified")
-            else l("Rasmiy do‘kon • xavf topilmadi", "Расмий дўкон • хавф топилмади",
-                "Официальный магазин • угроз не найдено", "Official store • no threat match")
-            "system" -> l("Tizim ilovasi", "Тизим иловаси", "Системное приложение", "System app")
-            "unknown" -> l("Tekshirib bo‘lmadi", "Текшириб бўлмади",
-                "Не удалось проверить", "Could not check")
-            else -> if (app.verdict == Verdict.SUSPICIOUS)
-                l("Shubhali kod", "Шубҳали код", "Подозрительный код", "Suspicious code")
-            else l("Shubhali manba", "Шубҳали манба", "Неизвестный источник", "Unverified source")
+    val listContainer = UiKit.stack(this)
+    fun renderFilteredList() {
+        listContainer.removeAllViews()
+        val visible = ranked.filter { when (appsFilter) {
+            "malicious" -> it.group == "malicious"
+            "risky" -> it.group == "risky" || it.group == "suspicious" || it.group == "review"
+            "play" -> it.group == "trusted" || it.group == "play"
+            else -> true
+        } }
+        add(listContainer, l("Ilovalar: ", "Иловалар: ", "Приложений: ", "Apps: ") + visible.size,
+            15f, bold = true)
+        if (visible.isEmpty()) {
+            gap(listContainer)
+            add(listContainer, if (ranked.isEmpty() && AppVerdictStore.completedAt(this) > 0L)
+                l("Ma’lumotlar eskirgan. Qayta tekshiring.", "Маълумотлар эскирган. Қайта текширинг.",
+                    "Результаты устарели. Запустите проверку снова.", "Results are outdated. Rescan apps.")
+            else if (ranked.isEmpty()) l("Natijalar uchun tekshiruvni boshlang.",
+                "Натижалар учун текширувни бошланг.", "Запустите проверку для получения результатов.",
+                "Run a device scan to populate the results.")
+            else l("Bu toifada ilovalar yo‘q", "Бу тоифада иловалар йўқ",
+                "Нет приложений в этой категории", "No apps in this category"), 14f, muted = true)
+            return
         }
-        val color = when (app.group) {
-            "malicious" -> p.red; "suspicious" -> 0xFFE8A044.toInt()
-            "trusted" -> p.green; "play" -> if (app.inspected) p.green else p.muted
-            "review", "unknown" -> p.muted; else -> 0xFFBE7912.toInt()
-        }
-        card(c) { block ->
-            val line = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; isClickable = true; isFocusable = true
-                setOnClickListener { showAppDetails(app, badgeText) }
-                contentDescription = "${app.name}. $badgeText"
-            }
-            val appRow = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            }
-            appRow.addView(AppIcons.installed(this, app.pkg, app.updateTime))
-            val appLabels = UiKit.stack(this).apply { setPadding(dp(12), 0, 0, 0) }
-            appLabels.addView(text(app.name, 16f, bold = true))
-            appLabels.addView(text(app.pkg, 12f, muted = true))
-            appRow.addView(appLabels, LinearLayout.LayoutParams(0, -2, 1f))
-            line.addView(appRow)
-            line.addView(text(badgeText, 13f, bold = true).apply {
-                setTextColor(color); setPadding(0, dp(7), 0, 0)
-            })
-            line.addView(text(when (app.coverage) {
-                ScanCoverage.FULL -> l("Tekshiruv yakunlandi", "Текширув якунланди", "Проверка завершена", "Scan completed")
-                ScanCoverage.PARTIAL -> l("Qo‘shimcha ma’lumot mavjud", "Қўшимча маълумот мавжуд",
-                    "Есть дополнительные сведения", "Technical details available")
-                ScanCoverage.NOT_ANALYZED -> l("Tekshirilmagan", "Текширилмаган", "Не анализировалось", "Not analyzed")
-            }, 12f, muted = true))
-            block.addView(line)
-            // Tapping an app opens its full findings. The two explicit
-            // actions are separately accessible and never perform removal silently.
-            val controls = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, 0)
-            }
-            val lookup = TextView(this).apply {
-                text = l("Fayl kodini ko‘rish", "Файл кодини кўриш", "Код файла", "File ID code")
-                textSize = 12.5f
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(p.text)
-                gravity = Gravity.CENTER
-                setPadding(dp(12), 0, dp(12), 0)
-                background = UiKit.shape(p.tint, dp(13).toFloat(), p.border)
-                minHeight = dp(48)
-                isClickable = true; isFocusable = true
-                setOnClickListener { showInstalledAppSha256(app.pkg, app.name) }
-            }
-            controls.addView(lookup, LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (!app.systemApp) {
-                val remove = FrameLayout(this).apply {
-                    background = UiKit.shape(if (p.bg == 0xFF0A1024.toInt())
-                        0xFF451F2A.toInt() else 0xFFFDEEF0.toInt(), dp(13).toFloat(), p.border, dp(1))
-                    isClickable = true; isFocusable = true
-                    contentDescription = l("O‘chirish", "Ўчириш", "Удалить", "Delete") + ": ${app.name}"
-                    setOnClickListener { confirmUninstall(app.pkg, app.name) }
+        var shownCount = 0
+        var moreButton: View? = null
+        fun appendBatch() {
+            moreButton?.let { listContainer.removeView(it) }
+            moreButton = null
+            val target = minOf(appsLimit, visible.size)
+            for (idx in shownCount until target) {
+                val app = visible[idx]
+                val badgeText = when (app.group) {
+                    "malicious" -> if (app.verdict == Verdict.MALICIOUS)
+                        l("Ma’lum zararli ilova", "Маълум зарарли илова", "Известная угроза", "Known threat")
+                    else l("Xavfli belgilar", "Хавфли белгилар", "Опасные признаки", "Dangerous indicators")
+                    "suspicious" -> if (app.reason.startsWith("Unverified app store:"))
+                        l("Tasdiqlanmagan do‘kon", "Тасдиқланмаган дўкон",
+                            "Неподтверждённый магазин", "Unverified app store")
+                    else l("Shubhali", "Шубҳали", "Подозрительное", "Suspicious")
+                    "review" -> l("Ko‘rib chiqish kerak", "Кўриб чиқиш керак", "Нужно проверить", "Review needed")
+                    "trusted" -> l("Ishonchli", "Ишончли", "Доверенное", "Trusted")
+                    "play" -> if (!app.inspected)
+                        l("Rasmiy do‘kon • tekshirib bo‘lmadi", "Расмий дўкон • текшириб бўлмади",
+                            "Официальный магазин • не проверено", "Official store • not verified")
+                    else l("Rasmiy do‘kon • xavf topilmadi", "Расмий дўкон • хавф топилмади",
+                        "Официальный магазин • угроз не найдено", "Official store • no threat match")
+                    "system" -> l("Tizim ilovasi", "Тизим иловаси", "Системное приложение", "System app")
+                    "unknown" -> l("Tekshirib bo‘lmadi", "Текшириб бўлмади",
+                        "Не удалось проверить", "Could not check")
+                    else -> if (app.verdict == Verdict.SUSPICIOUS)
+                        l("Shubhali kod", "Шубҳали код", "Подозрительный код", "Suspicious code")
+                    else l("Shubhali manba", "Шубҳали манба", "Неизвестный источник", "Unverified source")
                 }
-                remove.addView(UiKit.Icon(this, "trash", p.red),
-                    FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
-                controls.addView(remove, LinearLayout.LayoutParams(dp(50), dp(48)).apply {
-                    marginStart = dp(8)
-                })
+                val color = when (app.group) {
+                    "malicious" -> p.red; "suspicious" -> 0xFFE8A044.toInt()
+                    "trusted" -> p.green; "play" -> if (app.inspected) p.green else p.muted
+                    "review", "unknown" -> p.muted; else -> 0xFFBE7912.toInt()
+                }
+                card(listContainer) { block ->
+                    val line = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL; isClickable = true; isFocusable = true
+                        setOnClickListener { showAppDetails(app, badgeText) }
+                        contentDescription = "${app.name}. $badgeText"
+                    }
+                    val appRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    }
+                    appRow.addView(AppIcons.installed(this, app.pkg, app.updateTime))
+                    val appLabels = UiKit.stack(this).apply { setPadding(dp(12), 0, 0, 0) }
+                    appLabels.addView(text(app.name, 16f, bold = true))
+                    appLabels.addView(text(app.pkg, 12f, muted = true))
+                    appRow.addView(appLabels, LinearLayout.LayoutParams(0, -2, 1f))
+                    line.addView(appRow)
+                    line.addView(text(badgeText, 13f, bold = true).apply {
+                        setTextColor(color); setPadding(0, dp(7), 0, 0)
+                    })
+                    line.addView(text(when (app.coverage) {
+                        ScanCoverage.FULL -> l("Tekshiruv yakunlandi", "Текширув якунланди", "Проверка завершена", "Scan completed")
+                        ScanCoverage.PARTIAL -> l("Qo‘shimcha ma’lumot mavjud", "Қўшимча маълумот мавжуд",
+                            "Есть дополнительные сведения", "Technical details available")
+                        ScanCoverage.NOT_ANALYZED -> l("Tekshirilmagan", "Текширилмаган", "Не анализировалось", "Not analyzed")
+                    }, 12f, muted = true))
+                    block.addView(line)
+                    // Tapping an app opens its full findings. The two explicit
+                    // actions are separately accessible and never perform removal silently.
+                    val controls = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(8), 0, 0)
+                    }
+                    val lookup = TextView(this).apply {
+                        text = l("Fayl kodini ko‘rish", "Файл кодини кўриш", "Код файла", "File ID code")
+                        textSize = 12.5f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(p.text)
+                        gravity = Gravity.CENTER
+                        setPadding(dp(12), 0, dp(12), 0)
+                        background = UiKit.shape(p.tint, dp(13).toFloat(), p.border)
+                        minHeight = dp(48)
+                        isClickable = true; isFocusable = true
+                        setOnClickListener { showInstalledAppSha256(app.pkg, app.name) }
+                    }
+                    controls.addView(lookup, LinearLayout.LayoutParams(0, dp(48), 1f))
+                    if (!app.systemApp) {
+                        val remove = FrameLayout(this).apply {
+                            background = UiKit.shape(if (p.bg == 0xFF0A1024.toInt())
+                                0xFF451F2A.toInt() else 0xFFFDEEF0.toInt(), dp(13).toFloat(), p.border, dp(1))
+                            isClickable = true; isFocusable = true
+                            contentDescription = l("O‘chirish", "Ўчириш", "Удалить", "Delete") + ": ${app.name}"
+                            setOnClickListener { confirmUninstall(app.pkg, app.name) }
+                        }
+                        remove.addView(UiKit.Icon(this, "trash", p.red),
+                            FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
+                        controls.addView(remove, LinearLayout.LayoutParams(dp(50), dp(48)).apply {
+                            marginStart = dp(8)
+                        })
+                    }
+                    block.addView(controls)
+                }
             }
-            block.addView(controls)
+            shownCount = target
+            if (visible.size > shownCount) {
+                moreButton = button(listContainer, l("Yana 30 ta", "Яна 30 та", "Показать ещё 30", "Show 30 more"),
+                    primary = false) { appsLimit += 30; appendBatch() }
+            }
         }
+        appendBatch()
     }
-    if (visible.size > appsLimit) button(c, l("Yana 30 ta", "Яна 30 та", "Показать ещё 30", "Show 30 more"),
-        primary = false) { appsLimit += 30; render() }
+    segmentedChoices(c, options, appsFilter, 2) { appsFilter = it; appsLimit = 30; renderFilteredList() }
+    gap(c, 12)
+    c.addView(listContainer)
+    renderFilteredList()
     button(c, l("Xotiradagi APK natijalari", "Хотирадаги APK натижалари",
         "Результаты APK в памяти", "Stored APK scan results"), primary = false) { show("stored_apks") }
     button(c, if (scanInProgress) l("Tekshiruvni ko‘rish", "Текширувни кўриш", "Открыть проверку", "View ongoing scan")

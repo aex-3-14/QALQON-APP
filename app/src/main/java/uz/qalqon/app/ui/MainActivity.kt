@@ -57,6 +57,8 @@ import uz.qalqon.app.security.ScanEngine
 import uz.qalqon.app.security.ScanResult
 import uz.qalqon.app.security.StoredApkStore
 import uz.qalqon.app.security.Verdict
+import uz.qalqon.app.updates.AllowlistUpdater
+import uz.qalqon.app.updates.AppAllowlistUpdater
 import uz.qalqon.app.updates.ThreatStore
 import uz.qalqon.app.updates.ThreatUpdater
 import uz.qalqon.app.vpn.Quad9VpnService
@@ -148,13 +150,29 @@ class MainActivity : ComponentActivity() {
     internal var homeScanSubtitle: TextView? = null
     internal var homeScanProgressBar: ProgressBar? = null
     internal var homeScanCurrentLabel: TextView? = null
+    private var cachedPalette: UiKit.Palette? = null
+    private var cachedLang: String? = null
+    private var cachedDensity: Float = 0f
+    private var lastAppliedThemeBg: Int = 0
+    private var cachedAccessGranted: Boolean = false
+    private var cachedAccessAt: Long = -1L
+
+    internal fun refreshUiCache() {
+        cachedPalette = UiKit.palette(this)
+        cachedLang = Prefs.language(this)
+        cachedDensity = resources.displayMetrics.density
+    }
+
     internal val handler = Handler(Looper.getMainLooper())
     private val vpnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             if (!Prefs.accepted(this@MainActivity) || isFinishing) return
             if (uninstallUiPending) return
-            if (intent?.action == ProtectionStatus.ACTION_GUARD_CHANGED) refreshProtection()
-            else if (intent?.action == ProtectionStatus.ACTION_UPDATED &&
+            if (intent?.action == ProtectionStatus.ACTION_GUARD_CHANGED) {
+                cachedAccessAt = -1L
+                refreshUiCache()
+                refreshProtection()
+            } else if (intent?.action == ProtectionStatus.ACTION_UPDATED &&
                 page in setOf("home", "apps") && !scanInProgress && !initialScanRunning) render()
             else if (intent?.action == Quad9VpnService.ACTION_STATE_CHANGED &&
                 lastDisplayedVpnState != vpnLive()) {
@@ -182,10 +200,16 @@ class MainActivity : ComponentActivity() {
         lastDisplayedVpnState = vpnLive()
     }
 
-    internal val p get() = UiKit.palette(this)
-    internal fun dp(i: Int) = UiKit.dp(this, i)
-    internal fun l(uz: String, uzc: String, ru: String, en: String): String = when (Prefs.language(this)) {
-        "uzc" -> uzc; "ru" -> ru; "en" -> en; else -> uz
+    internal val p get() = cachedPalette ?: UiKit.palette(this).also { cachedPalette = it }
+    internal fun dp(i: Int): Int {
+        val d = if (cachedDensity > 0f) cachedDensity else resources.displayMetrics.density.also { cachedDensity = it }
+        return (i * d + .5f).toInt()
+    }
+    internal fun l(uz: String, uzc: String, ru: String, en: String): String {
+        val lang = cachedLang ?: Prefs.language(this).also { cachedLang = it }
+        return when (lang) {
+            "uzc" -> uzc; "ru" -> ru; "en" -> en; else -> uz
+        }
     }
     internal fun text(s: String, size: Float = 16f, bold: Boolean = false, muted: Boolean = false) =
         UiKit.txt(this, s, size, bold, muted)
@@ -225,6 +249,11 @@ class MainActivity : ComponentActivity() {
     }
 
     internal fun grantAccess(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val prevAt = cachedAccessAt
+        if (prevAt >= 0L && now - prevAt in 0L..500L) {
+            return cachedAccessGranted
+        }
         // Query Android, never infer permissions from the QALQON preference.
         val managerEnabled = runCatching {
             val manager = getSystemService(ACCESSIBILITY_SERVICE) as AccessibilityManager
@@ -238,7 +267,10 @@ class MainActivity : ComponentActivity() {
                 .any { it.packageName == packageName &&
                     it.className == InstallGuardService::class.java.name }
         }.getOrDefault(false)
-        return managerEnabled || settingsEnabled
+        val granted = managerEnabled || settingsEnabled
+        cachedAccessGranted = granted
+        cachedAccessAt = now
+        return granted
     }
 
     internal fun guardLive() = Prefs.effective(this) && grantAccess() && InstallGuardService.connected
@@ -287,11 +319,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        refreshUiCache()
         window.protectTouches()
         ScanUiState.activeActivity = WeakReference(this)
         debugBridge.onActivityCreated()
         ThreatUpdater.purgeOldKey(this)
         ThreatStore.preloadAsync(this)
+        AllowlistUpdater.preloadAsync(this)
+        AppAllowlistUpdater.preloadAsync(this)
         if (vpnLive() && Prefs.aiPhishingProtection(this)) {
             AiPhishingStore.preloadAsync(this)
         }
@@ -439,6 +474,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        cachedAccessAt = -1L
+        refreshUiCache()
         if (Prefs.accepted(this) && !isFinishing) {
             // Reconcile any package installs/removals that occurred while QALQON had no running receiver.
             val now = SystemClock.elapsedRealtime()
@@ -601,23 +638,27 @@ class MainActivity : ComponentActivity() {
         val label = if (initialScanTotal > 0) scanProgressLabel(initialScanChecked, initialScanTotal)
             else l("Tekshiruv boshlanmoqda…", "Текширув бошланмоқда…",
                 "Проверка начинается…", "Preparing the first scan…")
+        val indet = initialScanTotal <= 0
+        val maxVal = initialScanTotal.coerceAtLeast(1)
+        val progVal = initialScanChecked.coerceIn(0, maxVal)
+        val trimmedCurrent = initialScanCurrent.take(90)
         initialScanProgress?.apply {
-            isIndeterminate = initialScanTotal <= 0
-            max = initialScanTotal.coerceAtLeast(1)
-            progress = initialScanChecked.coerceIn(0, max)
+            if (isIndeterminate != indet) isIndeterminate = indet
+            if (max != maxVal) max = maxVal
+            if (progress != progVal) progress = progVal
         }
-        initialScanCurrentView?.text = initialScanCurrent.take(90)
+        initialScanCurrentView?.let { if (it.text != trimmedCurrent) it.text = trimmedCurrent }
         if (page == "home" && initialScanRunning && !scanInProgress) {
             homeScanProgressBar?.apply {
-                isIndeterminate = initialScanTotal <= 0
-                max = initialScanTotal.coerceAtLeast(1)
-                progress = initialScanChecked.coerceIn(0, max)
+                if (isIndeterminate != indet) isIndeterminate = indet
+                if (max != maxVal) max = maxVal
+                if (progress != progVal) progress = progVal
             }
-            homeScanCurrentLabel?.text = initialScanCurrent.take(90)
+            homeScanCurrentLabel?.let { if (it.text != trimmedCurrent) it.text = trimmedCurrent }
             // Updating just the subtitle avoids redrawing the shield on each APK.
-            homeScanSubtitle?.text = label
+            homeScanSubtitle?.let { if (it.text != label) it.text = label }
         }
-        initialScanCaption?.text = label
+        initialScanCaption?.let { if (it.text != label) it.text = label }
     }
 
     internal fun manualScanLabel(): String = if (scanPhase == "files")
@@ -626,29 +667,30 @@ class MainActivity : ComponentActivity() {
     else scanProgressLabel(scanCount, scanTotal)
 
     internal fun updateScanWidgets() {
+        val indet = !scanPercentAvailable
+        val statusLabel = if (scanStopping)
+            l("To‘xtatilmoqda…", "Тўхтатилмоқда…", "Останавливается…", "Stopping…")
+        else manualScanLabel()
+        val trimmedName = scanName.take(90)
         if (page == "home") {
             homeScanProgressBar?.apply {
-                isIndeterminate = !scanPercentAvailable
-                max = 100
-                progress = scanPercent
+                if (isIndeterminate != indet) isIndeterminate = indet
+                if (max != 100) max = 100
+                if (progress != scanPercent) progress = scanPercent
             }
-            homeScanSubtitle?.text = if (scanStopping)
-                l("To‘xtatilmoqda…", "Тўхтатилмоқда…", "Останавливается…", "Stopping…")
-                else manualScanLabel()
-            homeScanCurrentLabel?.text = scanName.take(90)
+            homeScanSubtitle?.let { if (it.text != statusLabel) it.text = statusLabel }
+            homeScanCurrentLabel?.let { if (it.text != trimmedName) it.text = trimmedName }
             return
         }
         if (page != "scan") return
         scanProgressBar?.apply {
-            isIndeterminate = !scanPercentAvailable
-            max = 100
-            progress = scanPercent
+            if (isIndeterminate != indet) isIndeterminate = indet
+            if (max != 100) max = 100
+            if (progress != scanPercent) progress = scanPercent
         }
         scanProgressRing?.progress = scanPercent / 100f
-        scanProgressText?.text = if (scanStopping)
-            l("To‘xtatilmoqda…", "Тўхтатилмоқда…", "Останавливается…", "Stopping…")
-        else manualScanLabel()
-        scanCurrentText?.text = scanName.take(90)
+        scanProgressText?.let { if (it.text != statusLabel) it.text = statusLabel }
+        scanCurrentText?.let { if (it.text != trimmedName) it.text = trimmedName }
     }
 
     internal fun settings(action: String) {
@@ -735,6 +777,7 @@ class MainActivity : ComponentActivity() {
 
     internal fun render(themeTransition: Boolean = false) {
         if (!Prefs.accepted(this)) { consent(); return }
+        refreshUiCache()
         val parent = findViewById<FrameLayout>(android.R.id.content)
         val dir = navigationDirection
         navigationDirection = 0
@@ -751,9 +794,12 @@ class MainActivity : ComponentActivity() {
             else GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(0xFFEDF2FF.toInt(), p.bg))
         UiKit.applySystemBarInsets(root)
-        window.setBackgroundDrawable(ColorDrawable(p.bg))
-        parent.setBackgroundColor(p.bg)
-        UiKit.updateBars(this)
+        if (lastAppliedThemeBg != p.bg) {
+            window.setBackgroundDrawable(ColorDrawable(p.bg))
+            parent.setBackgroundColor(p.bg)
+            UiKit.updateBars(this)
+            lastAppliedThemeBg = p.bg
+        }
         header(root)
         val scroll = ScrollView(this).apply {
             clipToPadding = false
@@ -833,7 +879,7 @@ class MainActivity : ComponentActivity() {
         if (dir != 0 && ValueAnimator.areAnimatorsEnabled()) {
             scroll.translationX = dp(14).toFloat() * dir
             scroll.animate().translationX(0f).setDuration(190)
-                .setInterpolator(DecelerateInterpolator()).start()
+                .setInterpolator(DecelerateInterpolator()).withLayer().start()
         }
         Notifier.updateStatus(this)
     }

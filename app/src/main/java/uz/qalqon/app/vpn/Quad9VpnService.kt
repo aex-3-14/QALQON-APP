@@ -1071,17 +1071,26 @@ class Quad9VpnService : VpnService() {
         unregisterScreenOffReceiver()
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: android.content.Context?, intent: Intent?) {
-                if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                    tlsPool?.evictIdle()
-                    AiPhishingStore.offload(this@Quad9VpnService, "screen_off")
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        tlsPool?.evictIdle()
+                        AiPhishingStore.scheduleScreenOffOffload(this@Quad9VpnService)
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        AiPhishingStore.cancelScreenOffOffload()
+                    }
                 }
             }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
         }
         runCatching {
             ContextCompat.registerReceiver(
                 this,
                 receiver,
-                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                filter,
                 ContextCompat.RECEIVER_NOT_EXPORTED
             )
             screenOffReceiver = receiver
@@ -1093,6 +1102,7 @@ class Quad9VpnService : VpnService() {
             runCatching { unregisterReceiver(receiver) }
         }
         screenOffReceiver = null
+        AiPhishingStore.cancelScreenOffOffload()
     }
 
     @Synchronized private fun shutdownTunnel(keepForeground: Boolean = false) {

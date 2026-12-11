@@ -15,18 +15,6 @@ internal class PslParser private constructor(
     private val privateWildcards: Set<String>,
     private val privateExceptions: Set<String>
 ) {
-    private val allExact: Set<String> = HashSet<String>(icannExact.size + privateExact.size).apply {
-        addAll(icannExact)
-        addAll(privateExact)
-    }
-    private val allWildcards: Set<String> = HashSet<String>(icannWildcards.size + privateWildcards.size).apply {
-        addAll(icannWildcards)
-        addAll(privateWildcards)
-    }
-    private val allExceptions: Set<String> = HashSet<String>(icannExceptions.size + privateExceptions.size).apply {
-        addAll(icannExceptions)
-        addAll(privateExceptions)
-    }
 
     data class ParsedDomain(
         val fqdn: String,
@@ -71,10 +59,10 @@ internal class PslParser private constructor(
             )
         }
 
-        val (icannIdx, _) = matchSuffix(labels, icannExact, icannWildcards, icannExceptions)
+        val (icannIdx, _) = matchSuffix(labels, includePrivate = false)
         val (icannSub, icannSld, icannSuf, icannReg) = splitAt(labels, icannIdx)
 
-        val (fullIdx, matchedExc) = matchSuffix(labels, allExact, allWildcards, allExceptions)
+        val (fullIdx, matchedExc) = matchSuffix(labels, includePrivate = true)
         val (sub, sld, suf, reg) = splitAt(labels, fullIdx)
 
         val isPrivate = when {
@@ -110,11 +98,18 @@ internal class PslParser private constructor(
         )
     }
 
+    private fun containsExact(cand: String, includePrivate: Boolean): Boolean =
+        cand in icannExact || (includePrivate && cand in privateExact)
+
+    private fun containsWildcard(cand: String, includePrivate: Boolean): Boolean =
+        cand in icannWildcards || (includePrivate && cand in privateWildcards)
+
+    private fun containsException(cand: String, includePrivate: Boolean): Boolean =
+        cand in icannExceptions || (includePrivate && cand in privateExceptions)
+
     private fun matchSuffix(
         labels: List<String>,
-        exact: Set<String>,
-        wildcards: Set<String>,
-        exceptions: Set<String>
+        includePrivate: Boolean
     ): Pair<Int, Boolean> {
         val n = labels.size
         if (n == 0) return 0 to false
@@ -122,7 +117,7 @@ internal class PslParser private constructor(
         // 1. Longest exception rule check.
         for (i in 0 until n) {
             val cand = joinRange(labels, i, n)
-            if (cand in exceptions) {
+            if (containsException(cand, includePrivate)) {
                 return minOf(i + 1, n - 1) to true
             }
         }
@@ -130,12 +125,12 @@ internal class PslParser private constructor(
         // 2. Longest exact or wildcard rule check.
         for (i in 0 until n) {
             val cand = joinRange(labels, i, n)
-            if (cand in exact) {
+            if (containsExact(cand, includePrivate)) {
                 return i to false
             }
             if (i + 1 < n) {
                 val parent = joinRange(labels, i + 1, n)
-                if (parent in wildcards) {
+                if (containsWildcard(parent, includePrivate)) {
                     return i to false
                 }
             }
@@ -168,10 +163,10 @@ internal class PslParser private constructor(
 
     companion object {
         fun load(input: InputStream): PslParser {
-            val icannExact = HashSet<String>(8192)
+            val icannExact = HashSet<String>(16_384)
             val icannWild = HashSet<String>(64)
             val icannExc = HashSet<String>(32)
-            val privExact = HashSet<String>(4096)
+            val privExact = HashSet<String>(8_192)
             val privWild = HashSet<String>(512)
             val privExc = HashSet<String>(16)
 
