@@ -20,8 +20,8 @@ android {
         applicationId = "uz.qalqon.security"
         minSdk = 26
         targetSdk = 36
-        versionCode = 103
-        versionName = "1.0.3b"
+        versionCode = 104
+        versionName = "1.0.4be"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -60,6 +60,7 @@ android {
 }
 
 dependencies {
+    implementation(files("libs/relay.aar"))
     implementation("androidx.activity:activity:1.9.3")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.core:core:1.13.1")

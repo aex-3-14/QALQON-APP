@@ -48,11 +48,8 @@ import uz.qalqon.app.updates.AllowlistUpdater
 import uz.qalqon.app.updates.AppAllowlistUpdater
 import uz.qalqon.app.updates.ThreatUpdater
 
-/** DNS-only TUN. Routes the QALQON virtual resolver and, in protected-app mode,
- * a bounded sink for dedicated public DNS-resolver IPs. No general traffic tunnel.
- * UDP IPv4+IPv6 system DNS is proxied to authenticated Quad9 DoT/DoH; TCP DNS,
- * arbitrary encrypted DNS and general IP connections are NOT comprehensively filtered.
- */
+/** Regular uses DNS host routes. Advanced also relays selected apps' TCP/UDP
+ * locally and applies extra rules to attributable browser connections. */
 class Quad9VpnService : VpnService() {
     companion object {
         const val ACTION_STOP = "uz.qalqon.security.vpn.STOP"
@@ -63,6 +60,8 @@ class Quad9VpnService : VpnService() {
         private const val CHANNEL = "qalqon_dns_service"
         private const val NOTIFICATION = 731
         @Volatile var isRunning = false
+            private set
+        @Volatile var advancedActive = false
             private set
         @Volatile var isStarting = false
             private set
@@ -78,6 +77,7 @@ class Quad9VpnService : VpnService() {
         0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x01)
 
     @Volatile private var tun: ParcelFileDescriptor? = null
+    @Volatile private var advanced: AdvancedTunnel? = null
     private var thread: Thread? = null
     private fun executor(): ThreadPoolExecutor {
         val weak = getSystemService(ActivityManager::class.java).isLowRamDevice ||
@@ -327,6 +327,7 @@ class Quad9VpnService : VpnService() {
                         }
                         val adopted = establishTunnel(
                             selected = selected,
+                            browserUids = BrowserFlowPolicy.browserUids(uidToPackages, selected),
                             resolvedMessengerPackagesByUid = resolvedMessengerPackagesByUid,
                             preflightClient = if (reachable) client else null
                         )
@@ -372,25 +373,9 @@ class Quad9VpnService : VpnService() {
         return START_STICKY
     }
 
-    private fun establishTunnel(
-        selected: Set<String>,
-        resolvedMessengerPackagesByUid: Map<Int, Set<String>>,
-        preflightClient: Quad9Tls? = null
-    ): Boolean {
-        val previousTun = tun
-        tun = null
-        runCatching { previousTun?.close() }
-        if (selected.isEmpty()) {
-            DebugLog.info(this, "VPN", "No active protected browsers or messengers to route; stopping tunnel")
-            Prefs.setVpnAllowed(this, false)
-            History.append(this, "Quad9 DNS VPN", "DNS_DISABLED",
-                "No supported protected browsers or messengers remaining to route")
-            shutdownTunnel()
-            stopSelf()
-            return false
-        }
+    private fun createInterface(selected: Set<String>, full: Boolean): ParcelFileDescriptor {
         val builder = Builder()
-            .setSession("QALQON Quad9 DNS")
+            .setSession(if (full) "QALQON Advanced" else "QALQON Quad9 DNS")
             .setMtu(1500)
             .setBlocking(true)
             .addAddress("10.88.0.2", 32)
@@ -410,8 +395,57 @@ class Quad9VpnService : VpnService() {
                 DebugLog.error(this, "VPN", "Skipped app $pkg in VPN setup", e)
             }
         }
-        if (addedCount == 0) {
-            DebugLog.info(this, "VPN", "No supported browser or messenger added to VPN; stopping tunnel")
+        check(addedCount > 0) { "No selected apps remain installed" }
+        if (full) {
+            builder.addRoute("0.0.0.0", 0).addRoute("::", 0)
+        } else {
+            ResolverBypassRoutes.ipv4.forEach { builder.addRoute(it, 32) }
+            ResolverBypassRoutes.ipv6.forEach { builder.addRoute(it, 128) }
+        }
+        return builder.establish() ?: error("Android refused VPN setup")
+    }
+
+    private fun selectRegularAfterFailure() {
+        Prefs.setAdvancedVpn(this, false)
+        History.append(this, "Quad9 DNS VPN", "ERROR", "Advanced VPN unavailable. Trying Regular mode.")
+        Notifier.show(this,
+            LocalText.of(this, "Kengaytirilgan rejim ishlamadi", "Кенгайтирилган режим ишламади",
+                "Продвинутый режим недоступен", "Advanced mode unavailable"),
+            LocalText.of(this, "Oddiy rejimga qaytilmoqda. Himoya holatini tekshiring.",
+                "Оддий режимга қайтилмоқда. Ҳимоя ҳолатини текширинг.",
+                "Возвращаемся в обычный режим. Проверьте состояние защиты.",
+                "Switching back to Regular. Check protection status."),
+            Notifier.THREAT_ID, destination = "dns")
+    }
+
+    private fun relayFailed(failed: AdvancedTunnel) {
+        Handler(Looper.getMainLooper()).post {
+            synchronized(this) {
+                if (advanced !== failed || !alive) return@synchronized
+                selectRegularAfterFailure()
+                // Use the same guarded reconfiguration path as a change in Settings.
+                try {
+                    checkNotNull(startService(Intent(this, Quad9VpnService::class.java).setAction(ACTION_RECONFIGURE)))
+                } catch (_: Exception) {
+                    Prefs.setVpnAllowed(this, false)
+                    shutdownTunnel()
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun establishTunnel(
+        selected: Set<String>,
+        browserUids: Set<Int>,
+        resolvedMessengerPackagesByUid: Map<Int, Set<String>>,
+        preflightClient: Quad9Tls? = null
+    ): Boolean {
+        val previousTun = tun
+        tun = null
+        runCatching { previousTun?.close() }
+        if (selected.isEmpty()) {
+            DebugLog.info(this, "VPN", "No active protected browsers or messengers to route; stopping tunnel")
             Prefs.setVpnAllowed(this, false)
             History.append(this, "Quad9 DNS VPN", "DNS_DISABLED",
                 "No supported protected browsers or messengers remaining to route")
@@ -419,10 +453,23 @@ class Quad9VpnService : VpnService() {
             stopSelf()
             return false
         }
-        ResolverBypassRoutes.ipv4.forEach { builder.addRoute(it, 32) }
-        ResolverBypassRoutes.ipv6.forEach { builder.addRoute(it, 128) }
-        DebugLog.info(this, "VPN", "Protected-app DNS: $addedCount selected browsers/messengers; other apps excluded")
-        val established = builder.establish() ?: error("Android refused DNS-only VPN")
+        val established = if (Prefs.advancedVpn(this)) {
+            try {
+                check(Build.VERSION.SDK_INT >= 29 && browserUids.isNotEmpty())
+                advanced = AdvancedTunnel(this, checkNotNull(connectivityManager), browserUids, ::relayFailed)
+                createInterface(selected, full = true)
+            } catch (failure: Throwable) {
+                if (failure !is Exception && failure !is LinkageError) throw failure
+                advanced?.close()
+                advanced = null
+                selectRegularAfterFailure()
+                createInterface(selected, full = false)
+            }
+        } else {
+            createInterface(selected, full = false)
+        }
+        val relay = advanced
+        advancedActive = relay != null
         messengerPackagesByUid = resolvedMessengerPackagesByUid
         tun = established
         starting = false
@@ -441,14 +488,15 @@ class Quad9VpnService : VpnService() {
         val adopted = if (preflightClient != null) pool.adopt(preflightClient) else false
         registerScreenOffReceiver()
         registerPrivateDnsMonitors()
-        DebugLog.info(this, "VPN", "Browser/messenger DNS-only tunnel established; IPv4 and IPv6 DNS routes active")
+        val mode = if (advancedActive) "Advanced" else "Regular"
+        DebugLog.info(this, "VPN", "$mode per-app VPN established")
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
         sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
         Notifier.updateStatus(this)
         History.append(this, "Quad9 DNS VPN", "STARTED",
-            "Browser/messenger encrypted DNS allowlist; other apps bypass QALQON VPN")
+            "$mode per-app VPN started")
         val packetWorkers = workers
-        thread = Thread({ handlePackets(established, packetWorkers, pool, sysResolver) }, "qalqon-dns-tun").also { it.start() }
+        thread = Thread({ handlePackets(established, packetWorkers, pool, sysResolver, relay) }, "qalqon-dns-tun").also { it.start() }
         return adopted
     }
 
@@ -616,7 +664,13 @@ class Quad9VpnService : VpnService() {
         dnsPermitted.incrementAndGet()
         val reply = PacketCodec.reply(packet, dns)
         if (alive && tun === descriptor) synchronized(sendLock) {
-            if (tun === descriptor) runCatching { output.write(reply) }
+            val activeRelay = advanced
+            if (tun === descriptor) {
+                if (activeRelay != null && callingMessengerPackages.isEmpty() && epoch == upstreamEpoch) {
+                    activeRelay.addresses.remember(packet.request, dns)
+                }
+                runCatching { output.write(reply) }
+            }
         }
     }
 
@@ -696,7 +750,11 @@ class Quad9VpnService : VpnService() {
             cached
         }
         synchronized(sendLock) {
-            if (tun === descriptor) runCatching { output.write(PacketCodec.reply(packet, payload)) }
+            val activeRelay = advanced
+            if (tun === descriptor) {
+                if (effectiveMessengerPackages.isEmpty()) activeRelay?.addresses?.remember(packet.request, payload)
+                runCatching { output.write(PacketCodec.reply(packet, payload)) }
+            }
         }
         return true
     }
@@ -705,7 +763,8 @@ class Quad9VpnService : VpnService() {
         descriptor: ParcelFileDescriptor,
         packetWorkers: ThreadPoolExecutor,
         pool: Quad9TlsPool,
-        sysResolver: SystemDnsResolver
+        sysResolver: SystemDnsResolver,
+        relay: AdvancedTunnel?
     ) {
         if (!alive || tun !== descriptor) return
         val dnsCache = DnsResponseCache()
@@ -725,6 +784,11 @@ class Quad9VpnService : VpnService() {
         val buf = ByteArray(1600)
         var readerFailure: Exception? = null
         try {
+            relay?.start { reply ->
+                synchronized(sendLock) {
+                    if (alive && tun === descriptor) output.write(reply)
+                }
+            }
             while (alive && tun === descriptor && !Thread.currentThread().isInterrupted) {
                 val n = input.read(buf)
                 if (n < 0) break
@@ -747,6 +811,9 @@ class Quad9VpnService : VpnService() {
                         if (tun === descriptor) runCatching { output.write(rst) }
                     }
                     if (rst != null) continue
+                } else if (relay != null) {
+                    relay.inject(buf, n)
+                    continue
                 }
                 val packet = PacketCodec.parse(buf, n) ?: continue
                 val queryDomain = PacketCodec.domain(packet.request)
@@ -789,6 +856,7 @@ class Quad9VpnService : VpnService() {
                 ) {
                     dnsCache.clear()
                     systemDnsCache.clear()
+                    relay?.addresses?.clear()
                 }
                 lastAllowlistRestricted = allowlistRestricted
                 lastAiEnabled = aiEnabled
@@ -900,7 +968,9 @@ class Quad9VpnService : VpnService() {
             readerFailure = e
         } finally {
             DomainSessionPolicy.unregisterDnsCacheEvictor(cacheEvictor)
-            if (alive && tun === descriptor) {
+            if (relay != null) {
+                relayFailed(relay)
+            } else if (alive && tun === descriptor) {
                 Handler(Looper.getMainLooper()).post {
                     synchronized(this) {
                         if (!alive || tun !== descriptor) return@synchronized
@@ -926,8 +996,7 @@ class Quad9VpnService : VpnService() {
             "allowed=${dnsPermitted.get()} denied=${dnsDenied.get()} aiBlocked=${dnsBlockedAi.get()} " +
             "cnameBlocked=${dnsBlockedCname.get()} unknownOwner=${dnsUnattributed.get()} invalidQuestion=${dnsInvalid.get()} " +
             "dedicatedResolverBypass=${bypassAttempted.get()} " +
-            "mode=protected-app. " +
-            "DNS-only VPN cannot see cached IP, arbitrary DoH or ordinary HTTPS connections")
+            "advanced=$advancedActive")
     }
 
     private fun notification(): Notification {
@@ -941,8 +1010,12 @@ class Quad9VpnService : VpnService() {
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_shield)
-            .setContentTitle("QALQON • Quad9 DNS")
-            .setContentText(if (isRunning) {
+            .setContentTitle(if (advancedActive) "QALQON • VPN" else "QALQON • Quad9 DNS")
+            .setContentText(if (isRunning && advancedActive) {
+                LocalText.of(this, "Kengaytirilgan rejim · DNS va TCP/UDP",
+                    "Кенгайтирилган режим · DNS ва TCP/UDP", "Продвинутый режим · DNS и TCP/UDP",
+                    "Advanced · DNS and local TCP/UDP relay")
+            } else if (isRunning) {
                 LocalText.of(this,
                     "Brauzer DNS filtri ishlayapti · qolgan ilovalar VPNSiz",
                     "Браузер DNS фильтри · бошқа иловалар VPNSиз",
@@ -1031,6 +1104,10 @@ class Quad9VpnService : VpnService() {
                     sharedDoh?.reset()
                     systemDnsResolver?.reset()
                     systemDnsCacheRef?.clear()
+                    advanced?.let { relay ->
+                        dnsCacheRef?.clear()
+                        relay.networkChanged()
+                    }
                     Quad9Endpoints.onNetworkChanged(UnderlyingNetwork.hasRoutableIpv6(cm, selected))
                 }
             }
@@ -1119,6 +1196,9 @@ class Quad9VpnService : VpnService() {
         starting = false
         isStarting = false
         isRunning = false
+        advancedActive = false
+        advanced?.close()
+        advanced = null
         messengerPackagesByUid = emptyMap()
         startup?.interrupt()
         startup = null

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4be (2026-12-13) — Beta-Experimental
+
+- **Opt-In Advanced Per-App VPN Relay (`AdvancedTunnel`, `BrowserFlowPolicy`, `Quad9VpnService`, `vpn-engine/`):** Added experimental Android 10+ Advanced Web Protection mode using a local gVisor TCP/UDP relay (`app/libs/relay.aar`, built from `vpn-engine/`) over protected sockets. Enforces a bounded RAM DNS-answer flow allowlist (`BrowserFlowPolicy`, up to 4,096 addresses for 1–300 s, rejecting external port 53/853 and fallback resolver IPs for recognized browser UIDs while exempting LAN destinations and preserving messenger routing), with automatic fallback to Regular mode on relay failure, a Home screen `Regular`/`Advanced` chip selector under Web protection (`HomeUi`, `MainUiComponents`, `SettingsUi`, `MainActions`, `MainActivity`, `Prefs`), updated shield-lock icon (`UiKit`), and `BrowserFlowPolicyTest`.
+- **Documentation & Legal Updates:** Updated `README.md`, `PRIVACY_POLICY.md`, `TERMS_OF_USE.md`, `THIRD_PARTY_NOTICES.md`, `LegalContent.kt`, `AndroidManifest.xml`, and bundled `app/src/main/assets/vpn-licenses.txt` to cover Advanced mode behavior, limitations, and relay third-party licenses.
+
 ## 1.0.3b (2026-12-13)
 
 - **Fake-Encrypted APK Scanning (`RawApkZipReader`, `ApkManifestFallback`):** Added read-only manual ZIP parser `RawApkZipReader` (EOCD, Central Directory, and Local File Header parsing via positional `FileChannel` reads) to detect general-purpose bit 0 (`0x0001`) encryption flags across Central Directory entries and critical Local File Headers and decode Stored or raw Deflate (`Inflater(nowrap = true)`) `classes*.dex` payloads with `Inflater.end()` cleanup and ZIP-bomb size caps. Added `ApkManifestFallback` using `PackageManager.getPackageArchiveInfo` (`GET_PERMISSIONS` on API < 33 and `PackageInfoFlags` on API 33+) when standard ZIP manifest parsing hits encryption errors or `0x0001` flags.

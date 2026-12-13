@@ -66,6 +66,7 @@ Compiled QALQON app releases bundle the offline **FUSION-3** (`fusion3_infra_res
 ## 4. Open-Source Libraries & Build Tooling
 
 The following libraries are declared in `app/build.gradle.kts` and compiled into the Android application:
+- **Advanced VPN relay** (`app/libs/relay.aar`) uses the SagerNet fork of gVisor, Google B-tree and Go mobile bindings. [Bundled licenses](app/src/main/assets/vpn-licenses.txt) accompany the library. Exact versions are pinned in `vpn-engine/go.mod`.
 - **AndroidX Activity** (`androidx.activity:activity:1.9.3`) — Apache License 2.0
 - **AndroidX Core** (`androidx.core:core:1.13.1`) — Apache License 2.0
 - **AndroidX WorkManager** (`androidx.work:work-runtime-ktx:2.10.4`) — Apache License 2.0

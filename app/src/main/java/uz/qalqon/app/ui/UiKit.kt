@@ -225,6 +225,13 @@ object UiKit {
             lineTo(4f, 6f); close()
         }
         val shieldTick = Path().apply { moveTo(8f, 12f); lineTo(11f, 15f); lineTo(16f, 9f) }
+        val shieldLockShackle = Path().apply {
+            moveTo(10f, 11.3f)
+            lineTo(10f, 9.8f)
+            arcTo(RectF(10f, 7.4f, 14f, 12.2f), 180f, 180f, false)
+            lineTo(14f, 11.3f)
+        }
+        val shieldLockBody = RectF(8.6f, 11.3f, 15.4f, 16.4f)
         val download = Path().apply { moveTo(7f, 11f); lineTo(12f, 16f); lineTo(17f, 11f) }
         val sync = Path().apply {
             moveTo(20f, 8f)
@@ -309,13 +316,11 @@ object UiKit {
                     canvas.drawPath(IconGeometry.shield, paint)
                     canvas.drawPath(IconGeometry.shieldTick, paint)
                 }
-                "shieldkey" -> {
+                "shieldlock", "shieldkey" -> {
                     canvas.drawPath(IconGeometry.shield, paint)
-                    paint.strokeWidth = 1.9f
-                    canvas.drawCircle(12f, 9.2f, 2.3f, paint)
-                    canvas.drawLine(12f, 11.5f, 12f, 17.5f, paint)
-                    canvas.drawLine(12f, 14.5f, 14.4f, 14.5f, paint)
-                    canvas.drawLine(12f, 16.8f, 14.0f, 16.8f, paint)
+                    paint.strokeWidth = 1.8f
+                    canvas.drawPath(IconGeometry.shieldLockShackle, paint)
+                    canvas.drawRoundRect(IconGeometry.shieldLockBody, 1.3f, 1.3f, paint)
                     paint.strokeWidth = 2.2f
                 }
                 "download" -> {

@@ -42,7 +42,7 @@
             </intent-filter>
             <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Optional user-consented DNS-only encrypted Quad9 phishing protection" />
+                android:value="Optional per-app DNS protection with opt-in local TCP and UDP filtering" />
         </service>
         <service android:name="androidx.work.impl.foreground.SystemForegroundService"
             android:foregroundServiceType="dataSync" tools:node="merge" />

@@ -32,9 +32,10 @@ You voluntarily control whether to grant Accessibility access, VPN permission, n
 
 ## 4. DNS VPN and Third-Party Services
 
-When Website Protection is enabled, QALQON routes DNS-only traffic for supported browsers and messengers through its local VPN to **Quad9** (`dns.quad9.net`) over encrypted DoT/DoH, optionally filtering against the locally stored approved-domain allowlist downloaded from GitHub (`aex-3-14/QALQON-Allowlist`).
+Regular mode filters DNS for selected apps. Browsers and opted-in messengers use **Quad9** (`dns.quad9.net`) over encrypted DoT/DoH, optionally filtering against the locally stored approved-domain allowlist downloaded from GitHub (`aex-3-14/QALQON-Allowlist`).
 
-- Custom app DoH/DoQ, direct IP connections, and non-protected apps bypass DNS-only filtering.
+- Custom DNS and direct IP connections can bypass Regular mode.
+- Advanced mode is optional. It relays TCP and UDP for selected apps on your device and checks recognized browser connections against recent DNS answers. It may slow down your phone, use more battery or interrupt legitimate connections. Shared IP addresses and unidentified connections limit coverage.
 - If Android Strict Private DNS (`hostname` mode) is enabled, QALQON disables its VPN so websites continue to load.
 - Only one Android VPN can run at a time.
 - QALQON can calculate and display a file's unique digital code (SHA-256) locally so you can manually check it on an external website of your choice; you are solely responsible for any manual external lookup you perform.

@@ -1,5 +1,7 @@
 package uz.qalqon.app.vpn
 
+import java.net.InetAddress
+
 /** DNS-only IPv4/IPv6 UDP TUN codec. No generic traffic forwarding. */
 object PacketCodec {
     private val dns4 = byteArrayOf(10, 88, 0, 1)
@@ -274,6 +276,53 @@ object PacketCodec {
             p = rdataEnd
         }
         return targets
+    }
+
+    /** Accept only A/AAAA answers for the question or its CNAME chain.
+     * Ignore additional records, truncated replies and mismatched questions. */
+    internal fun answerAddresses(query: ByteArray, response: ByteArray): List<Pair<InetAddress, Long>> {
+        val name = domain(query) ?: return emptyList()
+        if (!idMatch(query, response) || domain(response) != name ||
+            u16(response, 2) and 0xfa0f != 0x8000) return emptyList()
+        val question = questionEnd(query)
+        if (question < 17 || questionEnd(response) != question) return emptyList()
+        val type = u16(query, question - 4)
+        if ((type != 1 && type != 28) || u16(query, question - 2) != 1 ||
+            u16(response, question - 4) != type || u16(response, question - 2) != 1) return emptyList()
+        val answers = u16(response, 6)
+        if (answers !in 1..128) return emptyList()
+        val aliases = HashMap<String, Pair<String, Long>>()
+        val records = HashMap<String, MutableList<Pair<InetAddress, Long>>>()
+        var p = question
+        repeat(answers) {
+            val end = skipDnsName(response, p) ?: return emptyList()
+            if (end + 10 > response.size) return emptyList()
+            val owner = decodeDnsName(response, p, end) ?: return emptyList()
+            val rrType = u16(response, end)
+            val ttl = (u16(response, end + 4).toLong() shl 16) or u16(response, end + 6).toLong()
+            val start = end + 10
+            p = start + u16(response, end + 8)
+            if (p > response.size) return emptyList()
+            if (u16(response, end + 2) == 1) {
+                if (rrType == 5) {
+                    val alias = decodeDnsName(response, start, p) ?: return emptyList()
+                    aliases[owner] = alias to ttl
+                } else if (rrType == type && p - start == (if (type == 1) 4 else 16)) {
+                    val ip = InetAddress.getByAddress(response.copyOfRange(start, p))
+                    records.getOrPut(owner) { ArrayList() }.add(ip to ttl)
+                }
+            }
+        }
+        var target = name
+        var limit = Long.MAX_VALUE
+        repeat(17) {
+            val alias = aliases[target] ?: return records[target].orEmpty().map { (ip, ttl) ->
+                ip to minOf(ttl, limit)
+            }
+            target = alias.first
+            limit = minOf(alias.second, limit)
+        }
+        return emptyList()
     }
 
     fun domain(query: ByteArray): String? {

@@ -1,4 +1,4 @@
-# QALQON (`uz.qalqon.security`, v1.0.1b Public Beta)
+# QALQON (`uz.qalqon.security`, v1.0.4be Beta-Experimental)
 
 > **Public Beta — Source-Code-Only Transparency Release (Not Buildable Out of the Box)**
 >
@@ -9,7 +9,7 @@
 > - **Included dataset:** `app/src/main/assets/builtin_hashes.txt` (**124,685** deduplicated SHA-256 hashes from Droidware V2, **CC BY 4.0**) is included.
 > - **Local asset placement & build toolchain notes:** If assembling a private local build, `apk_hashes.jsonl.gz` would be placed at `app/src/main/assets/apk_hashes.jsonl.gz` and the FUSION-3 bundle under `app/src/main/assets/ai_model/`. The Gradle configuration targets **Java 17 bytecode** (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`, ABIs `arm64-v8a` and `armeabi-v7a`), while **Gradle 8.13** (specified in `gradle/wrapper/gradle-wrapper.properties`, with `gradle-wrapper.jar` omitted) **requires JDK 21** to run.
 
-**QALQON** is a single-module, 100% Kotlin, privacy-first Android security utility designed to help everyday users—especially elderly users—avoid malicious APKs, risky unknown-source app installations, and phishing websites. QALQON runs with **zero user accounts, zero ads, and zero analytics/telemetry**, performs all APK inspection and AI phishing scoring **strictly on-device**, and supports **four languages**: Uzbek (Latin), Uzbek (Cyrillic), Russian, and English.
+**QALQON** is a single-module, Kotlin-based, privacy-first Android security utility designed to help everyday users—especially elderly users—avoid malicious APKs, risky unknown-source app installations, and phishing websites. QALQON runs with **zero user accounts, zero ads, and zero analytics/telemetry**, performs all APK inspection and AI phishing scoring **strictly on-device**, and supports **four languages**: Uzbek (Latin), Uzbek (Cyrillic), Russian, and English.
 
 ---
 
@@ -27,7 +27,7 @@
   - `vpn/` — `Quad9VpnService`, `PacketCodec`, `TcpResetPacket`, `ResolverBypassRoutes`, `BrowserDnsPolicy`, `DomainSessionPolicy`, `BrowserPackages`, `MessengerPackages`, `ProtectedPackages`, `TrustedMessengerDns`, `Quad9Tls` (`Quad9TlsPool`), `Quad9Doh`, `Quad9Endpoints`, `SystemDnsResolver`, `DnsResponseCache`, `UnderlyingNetwork`, `PrivateDnsStatus`.
   - `ai/` — `AiPhishingStore`, `PhishingDomainClassifier`, `DomainFeatureExtractor`, `InfraFeatureExtractor`, `BrandAndLureAnalyzer`, `Fusion2Encoders`, `MarkovBinaryIndex`, `PslParser`, `ModelJsonReader`, `PhishingModelTypes`.
 - **Debug vs. Release Compile-Time Separation:** Debug-only tooling (`DebugMenuUi`, `DebugDiagnosticsRunner`, `AiReloadProfiler`) resides exclusively in `app/src/debug/` and `app/src/testDebug/`, while `app/src/release/` supplies compile-time no-op hooks (`DebugMenuBridge`, `DebugDiagnosticsHooks`, `AiReloadProfilerHooks`, `DebugLogVariant`, `VpnDenialLogger`) verified by `app/src/testRelease/java/uz/qalqon/app/ReleaseDebugExclusionTest.kt`. Release builds disable `logcat`, omit domain-name logging, and expose no log viewer/export UI.
-- **Bounded Network Surface:** `android:usesCleartextTraffic="false"`, `android:allowBackup="false"`, and `data_extraction_rules.xml` disable cleartext HTTP and backups. Outbound network activity is strictly limited to (1) optional encrypted Quad9 DNS / physical-network System DNS inside `Quad9VpnService`, and (2) HTTPS `GET` of two plain-text allowlists from `raw.githubusercontent.com/aex-3-14/QALQON-Allowlist`.
+- **Bounded Network Surface:** `android:usesCleartextTraffic="false"`, `android:allowBackup="false"`, and `data_extraction_rules.xml` disable cleartext HTTP and backups. QALQON uses Quad9 or physical-network system DNS and downloads two optional allowlists from `raw.githubusercontent.com/aex-3-14/QALQON-Allowlist`. Advanced mode also opens protected sockets directly to the destinations requested by selected apps.
 
 ---
 
@@ -61,9 +61,17 @@
 - **Installer Screen Dismissal:** `SystemInstallerPolicy` caches `MATCH_SYSTEM_ONLY` installers and their SHA-256 signing certificates for 5 minutes. `InstallerScreenPolicy` ignores uninstall/permission dialogs, excludes app-name nodes from `systemText` to prevent label spoofing, and dismisses risky sideloads via `GLOBAL_ACTION_BACK` (with `DismissTracker` and `BlockNotice` overlay / notification fallback).
 - **Browser URL Bar Shield (`BrowserUrlPolicy.kt`, `BrowserWarningNotice.kt`):** Queries only hardcoded URL-bar view IDs across 21 supported browsers, strips paths/queries/ports to extract only the normalized hostname, checks allowlist / blocklists / `AiPhishingStore.assess`, and displays a dimmed `"Leave site"` warning overlay showing only the hostname.
 
-### 4. Optional Local DNS-Only Split VPN (`Quad9VpnService.kt`)
+### 4. Optional local per-app VPN (`Quad9VpnService.kt`)
 
-- **Host-Route Split Tunnel:** Binds `10.88.0.2/32` (DNS `10.88.0.1/32`) and `fd88::2/128` (DNS `fd88::1/128`) without installing a default route (`0.0.0.0/0` or `::/0`). Applies `addAllowedApplication` only to installed supported browsers (`BrowserPackages`, 21), messengers (`MessengerPackages`, 27), and optional `AppAllowlistUpdater` entries (minus self and user exclusions).
+Select **Regular** or **Advanced** under **Web protection** on the Home screen on Android 10 or later. Regular is the default. Confirm the performance warning to opt in, and select **Regular** to switch back. The existing VPN permission, pause controls, app selection, exclusions and strict Private DNS conflict checks apply to both modes.
+
+**Advanced** adds IPv4 and IPv6 default routes for the existing app selection. Android shares these routes across all selected apps. A local gVisor relay forwards TCP and UDP over protected sockets. Recognized browser flows to public addresses require a recent matching A or AAAA answer from QALQON. A bounded RAM cache holds 4,096 addresses for 1–300 seconds, subject to CNAME expiry. Browser connections to external ports 53 and 853 and selected additional resolver addresses are rejected. LAN destinations are exempt from the address check. Messengers and flows Android cannot attribute retain the existing DNS rules without the additional browser restrictions.
+
+Browser caches may outlive the address cache. Pages may fail after a restart or network change. Shared IPs and unrecognized flows can still permit connections. The relay does not decrypt HTTPS. Advanced requires a selected supported browser. A relay initialization or I/O failure triggers a return to Regular if possible.
+
+**Building the relay** — The ZIP includes `app/libs/relay.aar` for arm64-v8a and armeabi-v7a. Gradle uses this file directly. To regenerate it, run `sh vpn-engine/build-android.sh` with Go 1.26.4, JDK 21, `ANDROID_HOME` set to SDK 36 and `ANDROID_NDK_HOME` set to NDK r27d. The script runs the relay tests first. Use Gradle 8.13 with Android SDK 36 and Build Tools 35.0.0 to run `gradle :app:assembleDebug` or `gradle :app:testDebugUnitTest --tests 'uz.qalqon.app.vpn.*'`.
+
+- **Regular mode host routes:** Binds `10.88.0.2/32` (DNS `10.88.0.1/32`) and `fd88::2/128` (DNS `fd88::1/128`) without installing a default route (`0.0.0.0/0` or `::/0`). Applies `addAllowedApplication` only to installed supported browsers (`BrowserPackages`, 21), messengers (`MessengerPackages`, 27), and optional `AppAllowlistUpdater` entries (minus self and user exclusions).
 - **Resolver Bypass Sinks & No TCP 53 Proxy:** Captures `/32` and `/128` sink routes for 16 public resolver IPs (Quad9, AdGuard, OpenDNS, NextDNS), returning stateless TCP RST / ICMP Port Unreachable. Google (`8.8.8.8`/`8.8.4.4`) and Cloudflare (`1.1.1.1`/`1.0.0.1`) are intentionally omitted so Telegram fallback DNS/DoH continues working. Canary domains (`use-application-dns.net`, `_dns.resolver.arpa`, `mask.icloud.com`, `mask-h2.icloud.com`) and TCP packets to virtual DNS `10.88.0.1`/`fd88::1` receive `NXDOMAIN` or TCP RST.
 - **Upstream Transport & Messenger Routing:**
   - Browsers and opted-in messengers query **Quad9** (`dns.quad9.net`) via pooled TLS 1.2/1.3 DoT (`Quad9TlsPool`, port 853, system CA hostname verification) with HTTP/2 DoH fallback (`Quad9Doh`, port 443, `OkHttp`). Runtime Quad9 failure fails closed (`SERVFAIL`), never falling back to plaintext ISP DNS.

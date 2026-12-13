@@ -42,6 +42,8 @@ Veb-himoyani yoqsangiz va Android VPN ruxsatini bersangiz, QALQON faqat qo‘lla
 
 Quad9 unga yuborilgan domen so‘rovlarini va tarmoq IP manzilini oladi. Quad9 maxfiylik siyosati: https://quad9.net/privacy/policy/. QALQON Quad9’ga APK fayllarni yoki xabar mazmunini yubormaydi.
 
+Kengaytirilgan rejimga rozilik bersangiz, QALQON tanlangan ilovalar TCP/UDP trafigini qurilmada qayta ishlab, bevosita manzilga uzatadi. U ulanish egasi, port va IP manzilini tekshiradi. DNS javoblaridagi IP manzillar tezkor xotirada besh daqiqagacha turadi. HTTPS ochilmaydi, trafik mazmuni saqlanmaydi.
+
 6. GitHub ro‘yxatlarini yuklab olish
 
 Avtomatik yangilash yoqilganida QALQON HTTPS orqali GitHub’dan (aex-3-14/QALQON-Allowlist) ruxsat etilgan sayt domenlari va himoyalanadigan brauzer/messenjer ilovalari ro‘yxatlarini yuklab oladi. GitHub IP manzil, so‘rov URL’i va User-Agent sarlavhasini ko‘rishi mumkin. QALQON hech qachon ilovalar ro‘yxatingizni, APK fayllarni yoki fayl kodlarini GitHub’ga yubormaydi. GitHub maxfiylik bayonoti: https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement.
@@ -79,6 +81,8 @@ QALQON ичида интернетсиз ишлайдиган иккита оф�
 
 Веб-ҳимоя ёқилганда QALQON фақат қўллаб-қувватланадиган браузерлар ва мессенжерлар учун илова бўйича VPN яратади, офлайн FUSION-3 AI модели хавфли деб топган доменларни қурилмада тўсади ва рухсат этилган DNS сўровларини шифрланган DNS-over-TLS ёки DNS-over-HTTPS орқали мустақил Quad9 резолверига (dns.quad9.net) юборади. Quad9 сиёсати: https://quad9.net/privacy/policy/. Қатъий Private DNS ёқилган бўлса, сайтлар тўхтаб қолмаслиги учун QALQON VPN’ни ўчиради.
 
+Кенгайтирилган режимга розилик берсангиз, QALQON танланган иловалар TCP/UDP трафигини қурилмада қайта ишлаб, бевосита манзилга узатади. У уланиш эгаси, порт ва IP манзилини текширади. DNS жавобларидаги IP манзиллар тезкор хотирада беш дақиқагача туради. HTTPS очилмайди, трафик мазмуни сақланмайди.
+
 6. GitHub рўйхатларини юклаб олиш
 
 Автоматик янгилашда QALQON HTTPS орқали GitHub’дан (aex-3-14/QALQON-Allowlist) рухсат этилган сайт ва илова рўйхатларини юклайди. Иловалар рўйхатингиз ёки файл кодларингиз юборилмайди. GitHub баёноти: https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement.
@@ -115,6 +119,8 @@ QALQON ичида интернетсиз ишлайдиган иккита оф�
 5. Дополнительный Quad9 DNS VPN
 
 При включении веб-защиты QALQON создаёт VPN только для поддерживаемых браузеров и мессенджеров, локально блокирует неразрешённые домены при включённом ограничении и фишинговые домены по оценке офлайн-модели FUSION-3, а разрешённые DNS-запросы пересылает по шифрованному DoT/DoH независимому резолверу Quad9 (dns.quad9.net) с временным кешированием ответов в памяти. Политика Quad9: https://quad9.net/privacy/policy/. При активном строгом Private DNS Android QALQON отключает свой VPN и предупреждает пользователя, чтобы загрузка сайтов не блокировалась.
+
+С вашего согласия продвинутый режим обрабатывает TCP/UDP выбранных приложений на устройстве и пересылает трафик по исходному адресу. QALQON проверяет владельца подключения, порт и IP-адрес. IP-адреса из ответов DNS хранятся в оперативной памяти до пяти минут. Приложение не расшифровывает HTTPS и не сохраняет содержимое трафика.
 
 6. Загрузка списков с GitHub
 
@@ -156,6 +162,8 @@ Only after reading a prominent in-app warning disclosure and optionally enabling
 5. Optional Quad9 DNS VPN
 
 If you activate Website Protection and grant Android's VPN permission, QALQON creates a per-app VPN for supported browsers and messaging apps. It enforces the locally stored approved-domain list when enabled, blocks suspected phishing domains locally via the offline FUSION-3 AI model when unrestricted, and forwards permitted, uncached DNS queries to the independent Quad9 resolver (dns.quad9.net) over encrypted DNS-over-TLS (port 853) or DNS-over-HTTPS (port 443), temporarily caching answers in memory. If Android Strict Private DNS (custom hostname mode) is active, QALQON disables its VPN and notifies you so web browsing is not blocked. Quad9 receives the domain queries sent to it and your connecting IP address under its own privacy policy: https://quad9.net/privacy/policy/.
+
+With your consent, Advanced mode relays TCP and UDP for selected apps on your device directly to their original destinations. QALQON checks the connection owner, port and IP address. Addresses from filtered DNS answers stay in memory for up to five minutes. QALQON does not decrypt HTTPS or save packet contents.
 
 6. GitHub allowlist downloads
 

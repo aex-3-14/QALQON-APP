@@ -73,9 +73,16 @@ internal fun MainActivity.requestVpnConsent() {
         Toast.makeText(this, l("Himoyani avval davom ettiring", "Ҳимояни давом эттиринг", "Сначала возобновите защиту", "Resume protection first"), Toast.LENGTH_LONG).show()
         return
     }
+    val advanced = Prefs.advancedVpn(this)
     AlertDialog.Builder(this)
-        .setTitle(l("Quad9 DNS (ixtiyoriy)", "Quad9 DNS (ихтиёрий)", "Quad9 DNS (необязательно)", "Optional Quad9 DNS"))
-        .setMessage(l(
+        .setTitle(if (advanced) l("Kengaytirilgan VPN", "Кенгайтирилган VPN", "Продвинутый VPN", "Advanced VPN")
+            else l("Quad9 DNS (ixtiyoriy)", "Quad9 DNS (ихтиёрий)", "Quad9 DNS (необязательно)", "Optional Quad9 DNS"))
+        .setMessage(if (advanced) l(
+            "QALQON tanlangan brauzer va messenjerlarning DNS, TCP va UDP trafigini telefonda qayta ishlaydi. Boshqa VPN bilan birga ishlamaydi. Davom etasizmi?",
+            "QALQON танланган браузер ва мессенжерларнинг DNS, TCP ва UDP трафигини телефонда қайта ишлайди. Бошқа VPN билан бирга ишламайди. Давом этасизми?",
+            "QALQON обрабатывает DNS, TCP и UDP выбранных браузеров и мессенджеров на телефоне. Android разрешает только один активный VPN. Продолжить?",
+            "QALQON will process DNS, TCP and UDP traffic for selected browsers and messengers on this phone. Android permits only one active VPN at a time. Continue?")
+        else l(
             "Brauzerlarda oflayn AI va Quad9 DNS ishlaydi, messenjerlarda esa sukut bo‘yicha faqat oflayn AI ishlaydi (Quad9 ni menyudan yoqish mumkin). Boshqa ilovalar ta’sirlanmaydi. Boshqa VPN bilan birga ishlamaydi. Rozimisiz?",
             "Браузерларда офлайн AI ва Quad9 DNS ишлайди, мессенжерларда эса сукут бўйича фақат офлайн AI ишлайди (Quad9 ни менюдан ёқиш мумкин). Бошқа иловалар ўзгармайди. Бошқа VPN билан бирга ишламайди. Розимисиз?",
             "В браузерах работают офлайн AI и Quad9 DNS, а в мессенджерах по умолчанию — только офлайн AI (Quad9 можно включить в меню). Остальные приложения не затрагиваются. Два VPN одновременно не работают. Продолжить?",
@@ -104,12 +111,14 @@ internal fun MainActivity.startVpn() {
     // The service sends a state broadcast. Redrawing on timers caused shield flashing.
 }
 
-internal fun MainActivity.reconfigureDnsVpn() {
+internal fun MainActivity.reconfigureDnsVpn(): Boolean {
     if (vpnLive() || (Quad9VpnService.isStarting && Prefs.vpnAllowed(this) && !Prefs.isPaused(this))) {
-        runCatching { startService(Intent(this, Quad9VpnService::class.java)
-            .setAction(Quad9VpnService.ACTION_RECONFIGURE)) }
+        return runCatching { startService(Intent(this, Quad9VpnService::class.java)
+            .setAction(Quad9VpnService.ACTION_RECONFIGURE)) != null }
             .onFailure { DebugLog.error(this, "UI", "Reconfiguring DNS VPN failed", it) }
+            .getOrDefault(false)
     }
+    return true
 }
 
 internal fun MainActivity.stopVpn() {

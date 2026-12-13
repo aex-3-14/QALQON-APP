@@ -348,6 +348,7 @@ internal fun MainActivity.home(c: LinearLayout) {
             else l("O‘chirilgan", "Ўчирилган", "Выключено", "Off") },
             checked = { vpnLive() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() },
             onRow = { show("web_home") })
+        vpnModeSelector(protection)
     }
     card(c) { summary ->
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }

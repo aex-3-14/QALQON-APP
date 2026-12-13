@@ -64,10 +64,11 @@ QALQON **never** inspects webpage content, messaging apps, reads conversations, 
 ## 5. Optional Quad9 DNS VPN (`Quad9VpnService`)
 
 If you explicitly activate **Website Protection** and grant Android's VPN permission:
-- QALQON creates a local, DNS-only per-app VPN restricted solely to supported web browsers and messaging apps (all other apps bypass the VPN completely);
+- Regular mode uses a local DNS filter for the selected browsers and messengers.
+- If you confirm Advanced mode, QALQON also relays TCP and UDP traffic for these apps on your device. It checks connection ownership, protocols, ports and IP addresses. It forwards permitted traffic directly to the original destinations, without decrypting HTTPS or storing packet contents. Up to 4,096 IP addresses from filtered DNS replies are held in RAM for up to five minutes.
 - When **Only approved websites** is enabled, unapproved domain queries are answered locally with `NXDOMAIN` without leaving your device;
 - When unrestricted (or before the allowlist downloads) and **Offline AI phishing shield** is enabled, suspected phishing domains are evaluated and blocked locally by the **FUSION-3** model without leaving your device;
-- Permitted, uncached UDP DNS queries are forwarded over encrypted DNS-over-TLS (port 853) or encrypted DNS-over-HTTPS (port 443) to the independent **Quad9** resolver (`dns.quad9.net`) and cached temporarily in memory (up to 300 seconds, max 512 entries);
+- For verified messengers, the default upstream is the physical network’s DNS resolver. For browsers and messengers opted into Quad9, permitted uncached DNS queries are forwarded over encrypted DNS-over-TLS (port 853) or encrypted DNS-over-HTTPS (port 443) to the independent **Quad9** resolver (`dns.quad9.net`) and cached temporarily in memory (up to 300 seconds, max 512 entries);
 - If Android Strict Private DNS (custom hostname mode) is active, QALQON disables its DNS VPN and alerts you so websites continue loading.
 
 Quad9 receives only the permitted DNS domain queries sent to it and standard connection metadata (such as your connecting IP address) governed by Quad9's own privacy policy: <https://quad9.net/privacy/policy/>. QALQON never sends APK files, full web payloads, or chat contents to Quad9.

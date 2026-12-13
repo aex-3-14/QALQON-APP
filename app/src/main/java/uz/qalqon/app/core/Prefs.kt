@@ -20,6 +20,8 @@ object Prefs {
     fun setLanguage(c: Context, lang: String) = p(c).edit().putString("language", lang).apply()
     fun appearance(c: Context) = p(c).getString("appearance", "system") ?: "system"
     fun setAppearance(c: Context, mode: String) = p(c).edit().putString("appearance", mode).apply()
+    fun advancedVpn(c: Context) = p(c).getBoolean("vpn_advanced", false)
+    fun setAdvancedVpn(c: Context, enabled: Boolean) = p(c).edit().putBoolean("vpn_advanced", enabled).apply()
     fun vpnAllowed(c: Context) = p(c).getBoolean("vpn_allowed", false)
     fun setVpnAllowed(c: Context, yes: Boolean) = p(c).edit()
         .putBoolean("vpn_allowed", yes)

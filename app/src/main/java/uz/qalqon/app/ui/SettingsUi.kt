@@ -13,6 +13,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import uz.qalqon.app.ai.AiPhishingStore
 import uz.qalqon.app.ai.SensitivityProfile
 import uz.qalqon.app.core.Prefs
@@ -25,6 +26,7 @@ import uz.qalqon.app.updates.ThreatUpdater
 import uz.qalqon.app.vpn.MessengerPackages
 import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.ProtectedPackages
+import uz.qalqon.app.vpn.Quad9VpnService
 import java.text.DateFormat
 import java.util.Date
 
@@ -273,7 +275,7 @@ internal fun MainActivity.advancedDetails(c: LinearLayout) {
             l("Qaysi ilovalarda ishlashi va himoya holati", "Қайси иловаларда ишлаши ва ҳимоя ҳолати",
                 "Приложения и состояние защиты", "Supported apps and protection status"), onRow = { show("dns") })
         panel.addView(UiKit.divider(this))
-        row(panel, "shieldkey", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
+        row(panel, "shieldlock", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
             "Quad9 для мессенджеров", "Quad9 for messengers"),
             { messengerQuad9Summary() },
             onRow = { show("messenger_quad9") })
@@ -569,6 +571,88 @@ internal fun MainActivity.privateDnsWarningCard(c: LinearLayout) {
     }
 }
 
+internal fun MainActivity.vpnModeSelector(block: LinearLayout) {
+    gap(block, 10)
+    add(block, l("VEB-HIMOYA REJIMI", "ВЕБ-ҲИМОЯ РЕЖИМИ", "РЕЖИМ ВЕБ-ЗАЩИТЫ", "WEB PROTECTION MODE"),
+        12f, bold = true, muted = true)
+    gap(block, 7)
+    if (Build.VERSION.SDK_INT < 29) {
+        add(block, l(
+            "Oddiy rejim. Kengaytirilgan rejim uchun Android 10 yoki yangiroq versiya kerak.",
+            "Оддий режим. Кенгайтирилган режим учун Android 10 ёки янгироқ версия керак.",
+            "Обычный режим. Для продвинутого режима нужен Android 10 или новее.",
+            "Regular mode. Advanced requires Android 10 or later."
+        ), 12.5f, muted = true)
+        return
+    }
+
+    fun modeKey() = if (Prefs.advancedVpn(this)) "advanced" else "regular"
+    fun modeCaption(): String {
+        val selected = Prefs.advancedVpn(this)
+        return when {
+            vpnLive() && selected != Quad9VpnService.advancedActive ->
+                l("Rejim o‘zgarmoqda…", "Режим ўзгармоқда…", "Смена режима…", "Switching modes…")
+            !selected -> l("Oddiy rejim · DNS filtri", "Оддий режим · DNS фильтри",
+                "Обычный режим · DNS-фильтр", "Regular mode · DNS filtering")
+            vpnLive() -> l("Kengaytirilgan · brauzer ulanishlari tekshirilmoqda",
+                "Кенгайтирилган · браузер уланишлари текширилмоқда",
+                "Продвинутый · проверяются подключения браузеров",
+                "Advanced · checking browser connections")
+            else -> l("Kengaytirilgan · veb-himoya yoqilganda ishga tushadi",
+                "Кенгайтирилган · веб-ҳимоя ёқилганда ишга тушади",
+                "Продвинутый · включится с защитой сайтов",
+                "Advanced · starts with website protection")
+        }
+    }
+
+    fun selectMode(advanced: Boolean) {
+        val previous = Prefs.advancedVpn(this)
+        Prefs.setAdvancedVpn(this, advanced)
+        if (!reconfigureDnsVpn()) {
+            Prefs.setAdvancedVpn(this, previous)
+            Toast.makeText(this, l("Rejimni o‘zgartirib bo‘lmadi", "Режимни ўзгартириб бўлмади",
+                "Не удалось сменить режим", "Could not switch modes"), Toast.LENGTH_LONG).show()
+        }
+        refreshProtection()
+    }
+
+    val applySelection = segmentedChoices(
+        block,
+        listOf(
+            "regular" to l("Oddiy", "Оддий", "Обычный", "Regular"),
+            "advanced" to l("Kengaytirilgan", "Кенгайтирилган", "Продвинутый", "Advanced")
+        ),
+        modeKey(),
+        2,
+        autoSelect = false
+    ) { chosen ->
+        if (chosen == "regular") {
+            selectMode(false)
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle(l("Kengaytirilgan rejim yoqilsinmi?", "Кенгайтирилган режим ёқилсинми?",
+                    "Включить продвинутый режим?", "Enable Advanced mode?"))
+                .setMessage(l(
+                    "QALQON tanlangan brauzer va messenjerlarning TCP/UDP trafigini telefonda qayta ishlaydi. Brauzerda filtr yaqinda DNS orqali ko‘rmagan ommaviy IP manzillariga yangi ulanishlar to‘siladi.\n\nTelefon va internet sekinlashishi, batareya tezroq tugashi mumkin. Ba’zi saytlar ochilmasa yoki qo‘ng‘iroqlar uzilsa, oddiy rejimga qayting.",
+                    "QALQON танланган браузер ва мессенжерларнинг TCP/UDP трафигини телефонда қайта ишлайди. Браузерда фильтр яқинда DNS орқали кўрмаган оммавий IP манзилларига янги уланишлар тўсилади.\n\nТелефон ва интернет секинлашиши, батарея тезроқ тугаши мумкин. Баъзи сайтлар очилмаса ёки қўнғироқлар узилса, оддий режимга қайтинг.",
+                    "QALQON обрабатывает трафик TCP/UDP выбранных браузеров и мессенджеров на телефоне. Для браузеров блокируются новые подключения к публичным IP-адресам, которых нет в недавних ответах DNS-фильтра.\n\nТелефон и интернет могут работать медленнее, а батарея — разряжаться быстрее. Если сайты перестанут открываться или звонки начнут прерываться, вернитесь в обычный режим.",
+                    "QALQON processes selected browsers’ and messengers’ TCP/UDP traffic on your phone. For recognized browser connections, it blocks public IP addresses missing from recent filtered DNS answers.\n\nYour phone and internet may slow down, and your battery may drain faster. If sites stop loading or calls drop, switch back to Regular mode."))
+                .setNegativeButton(l("Oddiy rejimda qolish", "Оддий режимда қолиш",
+                    "Оставить обычный", "Keep Regular"), null)
+                .setPositiveButton(l("Yoqish", "Ёқиш", "Включить", "Enable")) { _, _ -> selectMode(true) }
+                .show().also { styleDialog(it) }
+        }
+    }
+    gap(block, 8)
+    val caption = text(modeCaption(), 12.5f, muted = true)
+    block.addView(caption)
+    refreshProtectionViews.add {
+        applySelection(modeKey())
+        val updated = modeCaption()
+        if (caption.text != updated) caption.text = updated
+    }
+}
+
 /** Simple Home web-protection screen; detailed controls remain in More. */
 internal fun MainActivity.webHome(c: LinearLayout) {
     if (vpnLive() && Prefs.aiPhishingProtection(this) && AiPhishingStore.status() == AiPhishingStore.Status.LOADING) {
@@ -652,7 +736,7 @@ internal fun MainActivity.webHome(c: LinearLayout) {
                 }
             })
         block.addView(UiKit.divider(this))
-        row(block, "shieldkey", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
+        row(block, "shieldlock", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
             "Quad9 для мессенджеров", "Quad9 for messengers"),
             { messengerQuad9Summary() },
             onRow = { show("messenger_quad9") })
@@ -824,7 +908,7 @@ internal fun MainActivity.dns(c: LinearLayout) {
         ), 12f, muted = true)
     }
     card(c) { block ->
-        row(block, "shieldkey", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
+        row(block, "shieldlock", l("Messenjerlar uchun Quad9", "Мессенжерлар учун Quad9",
             "Quad9 для мессенджеров", "Quad9 for messengers"),
             { messengerQuad9Summary() },
             onRow = { show("messenger_quad9") })
@@ -832,10 +916,11 @@ internal fun MainActivity.dns(c: LinearLayout) {
     card(c) { block ->
         expandable(block, l("Cheklovlar haqida", "Чекловлар ҳақида", "Об ограничениях", "Protection limitations"),
             "globe", false, {}) { details ->
-            add(details, l("Ba’zi ilovalar shifrlangan so‘rovlar yoki tayyor IP manzillari orqali himoyani chetlab o‘tishi mumkin. QALQON barcha saytlarni nazorat qila olmaydi.",
-                "Баъзи иловалар шифрланган сўровлар ёки тайёр IP манзиллари билан ҳимояни четлаб ўтиши мумкин.",
-                "Некоторые приложения могут обходить проверку через зашифрованный DNS или прямые IP-адреса.",
-                "Apps using their own encrypted DNS or direct IP connections may bypass this DNS-only filter."), 13f, muted = true)
+            add(details, l(
+                "Oddiy rejimda ilovalar shifrlangan DNS yoki IP manzili orqali filtrni chetlab o‘tishi mumkin. Kengaytirilgan rejim aniqlangan brauzer ulanishlarini tekshiradi. Umumiy IP va yashirin DNS sababli ayrim saytlar tekshiruvdan o‘tmay qolishi mumkin.",
+                "Оддий режимда иловалар шифрланган DNS ёки IP манзили орқали фильтрни четлаб ўтиши мумкин. Кенгайтирилган режим аниқланган браузер уланишларини текширади. Умумий IP ва яширин DNS сабабли айрим сайтлар текширувдан ўтмай қолиши мумкин.",
+                "В обычном режиме приложения могут обойти фильтр через зашифрованный DNS или прямой IP. В продвинутом режиме проверяются подключения, которые Android связывает с браузерами. Общие IP-адреса и зашифрованный DNS могут скрывать отдельные сайты.",
+                "In Regular mode, encrypted DNS or direct IP connections can bypass the filter. Advanced checks connections Android identifies as browser traffic. Shared IP addresses and encrypted DNS can still hide individual sites."), 13f, muted = true)
         }
     }
 }
@@ -1020,7 +1105,7 @@ internal fun MainActivity.messengerQuad9(c: LinearLayout) {
     card(c) { block ->
         row(
             block,
-            "shieldkey",
+            "shieldlock",
             l("Barcha messenjerlar uchun Quad9", "Барча мессенжерлар учун Quad9",
                 "Quad9 для всех мессенджеров", "Quad9 for all messengers"),
             {

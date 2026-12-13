@@ -238,13 +238,15 @@ internal fun MainActivity.segmentedChoices(
     options: List<Pair<String, String>>,
     selected: String,
     columns: Int,
+    autoSelect: Boolean = true,
     onSelect: (String) -> Unit
-) {
+): (String) -> Unit {
     val container = UiKit.stack(this, 5).apply {
         background = UiKit.shape(p.tint, dp(22).toFloat(), p.border, dp(1))
     }
     parent.addView(container, LinearLayout.LayoutParams(-1, -2))
     val selections = mutableListOf<(String) -> Unit>()
+    val applySelection: (String) -> Unit = { key -> selections.forEach { it(key) } }
     for (start in options.indices step columns) {
         val line = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -282,7 +284,7 @@ internal fun MainActivity.segmentedChoices(
                 selections.add(::select)
                 setOnClickListener {
                     if (!isSelected) {
-                        selections.forEach { it(value) }
+                        if (autoSelect) applySelection(value)
                         onSelect(value)
                     }
                 }
@@ -290,6 +292,7 @@ internal fun MainActivity.segmentedChoices(
             line.addView(item, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         }
     }
+    return applySelection
 }
 
 /** Native dialog content with an independent full-width action stack.

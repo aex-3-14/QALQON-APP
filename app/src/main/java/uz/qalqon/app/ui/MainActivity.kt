@@ -175,7 +175,7 @@ class MainActivity : ComponentActivity() {
             } else if (intent?.action == ProtectionStatus.ACTION_UPDATED &&
                 page in setOf("home", "apps") && !scanInProgress && !initialScanRunning) render()
             else if (intent?.action == Quad9VpnService.ACTION_STATE_CHANGED &&
-                lastDisplayedVpnState != vpnLive()) {
+                (lastDisplayedVpnState != vpnLive() || page == "home" || page == "dns" || page == "web_home")) {
                 when (page) {
                     "setup", "privacy" -> render()
                     "home", "dns", "web_home", "messenger_quad9" -> refreshProtection()
