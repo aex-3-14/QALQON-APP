@@ -309,9 +309,9 @@ class DnsVpnSecurityPolicyTest {
             "com.example.bank"
         )
         // API 29+ default: messengers enter TUN for Offline AI, with Quad9 disabled by default.
-        val api29Default = ProtectedPackages.effective(
+        val catalog = ProtectedPackages(onlineMessengers = setOf("org.telegram.messenger", "com.whatsapp"))
+        val api29Default = catalog.effective(
             installed = installed,
-            online = setOf("org.telegram.messenger", "com.whatsapp"),
             excluded = emptySet(),
             selfPackage = "uz.qalqon.security",
             canAttributePerUid = true
@@ -321,21 +321,21 @@ class DnsVpnSecurityPolicyTest {
             api29Default
         )
         assertFalse(
-            ProtectedPackages.isQuad9EnabledForMessenger(
+            AppCategory.MESSENGER.isQuad9EnabledForMessenger(
                 "org.telegram.messenger",
                 quad9ForAllMessengers = false,
                 includedMessengers = emptySet()
             )
         )
         assertTrue(
-            ProtectedPackages.isQuad9EnabledForMessenger(
+            AppCategory.MESSENGER.isQuad9EnabledForMessenger(
                 "org.telegram.messenger",
                 quad9ForAllMessengers = false,
                 includedMessengers = setOf("org.telegram.messenger")
             )
         )
         assertTrue(
-            ProtectedPackages.isQuad9EnabledForMessenger(
+            AppCategory.MESSENGER.isQuad9EnabledForMessenger(
                 "com.whatsapp",
                 quad9ForAllMessengers = true,
                 includedMessengers = emptySet()
@@ -343,9 +343,8 @@ class DnsVpnSecurityPolicyTest {
         )
 
         // Pre-API 29 default: messengers are excluded from VPN routing unless Quad9 is enabled.
-        val legacyDefault = ProtectedPackages.effective(
+        val legacyDefault = catalog.effective(
             installed = installed,
-            online = setOf("org.telegram.messenger", "com.whatsapp"),
             excluded = emptySet(),
             selfPackage = "uz.qalqon.security",
             canAttributePerUid = false
@@ -353,9 +352,8 @@ class DnsVpnSecurityPolicyTest {
         assertEquals(setOf("com.android.chrome"), legacyDefault)
 
         // Pre-API 29 opt-in: only explicitly opted-in messengers join browsers.
-        val legacyWithTelegramOptIn = ProtectedPackages.effective(
+        val legacyWithTelegramOptIn = catalog.effective(
             installed = installed,
-            online = emptySet(),
             excluded = emptySet(),
             selfPackage = "uz.qalqon.security",
             includedMessengers = setOf("org.telegram.messenger"),
@@ -364,9 +362,8 @@ class DnsVpnSecurityPolicyTest {
         assertEquals(setOf("com.android.chrome", "org.telegram.messenger"), legacyWithTelegramOptIn)
 
         // Pre-API 29 global messenger Quad9 opt-in includes all installed messengers.
-        val legacyWithGlobalOptIn = ProtectedPackages.effective(
+        val legacyWithGlobalOptIn = catalog.effective(
             installed = installed,
-            online = emptySet(),
             excluded = emptySet(),
             selfPackage = "uz.qalqon.security",
             quad9ForAllMessengers = true,
@@ -378,9 +375,8 @@ class DnsVpnSecurityPolicyTest {
         )
 
         // Browser exclusion + messenger opt-in.
-        val withBrowserExcluded = ProtectedPackages.effective(
+        val withBrowserExcluded = catalog.effective(
             installed = installed,
-            online = emptySet(),
             excluded = setOf("com.android.chrome"),
             selfPackage = "uz.qalqon.security",
             includedMessengers = setOf("org.telegram.messenger")
@@ -388,9 +384,8 @@ class DnsVpnSecurityPolicyTest {
         assertEquals(setOf("org.telegram.messenger", "com.whatsapp"), withBrowserExcluded)
 
         // Explicit exclusion overrides opt-in on both API 29+ and pre-API 29.
-        val exclusionWins = ProtectedPackages.effective(
+        val exclusionWins = catalog.effective(
             installed = installed,
-            online = emptySet(),
             excluded = setOf("org.telegram.messenger"),
             selfPackage = "uz.qalqon.security",
             includedMessengers = setOf("org.telegram.messenger"),
@@ -402,7 +397,7 @@ class DnsVpnSecurityPolicyTest {
         // Settings UI catalog still discovers installed browsers and messengers for opt-in.
         assertEquals(
             setOf("com.android.chrome", "org.telegram.messenger", "com.whatsapp"),
-            ProtectedPackages.installed(installed)
+            catalog.installed(installed).keys
         )
 
         // Verified UID map excludes non-opted-in messengers when excluded, and includes active ones.

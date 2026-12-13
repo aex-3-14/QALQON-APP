@@ -26,6 +26,7 @@ object DomainSessionPolicy {
     private val sessionBlocked = boundedMap(MAX_SESSION_BLOCKED)
     private val tempBypass = boundedMap(MAX_TEMP_BYPASS)
     private val quad9Blocked = boundedMap(MAX_QUAD9_BLOCKED)
+    private val quad9Listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val cacheEvictors = CopyOnWriteArrayList<(String) -> Unit>()
 
     private fun boundedMap(maxEntries: Int) = object : LinkedHashMap<String, Long>(64, 0.75f, true) {
@@ -146,6 +147,14 @@ object DomainSessionPolicy {
         }
     }
 
+    internal fun registerQuad9Listener(listener: (String) -> Unit) {
+        quad9Listeners.addIfAbsent(listener)
+    }
+
+    internal fun unregisterQuad9Listener(listener: (String) -> Unit) {
+        quad9Listeners.remove(listener)
+    }
+
     /**
      * Records a Quad9 threat-blocked domain observed in the VPN DNS path so the
      * browser Accessibility zone can consult Quad9 verdicts locally without external calls.
@@ -157,6 +166,7 @@ object DomainSessionPolicy {
             if (isTemporarilyBypassedLocked(host, now)) return
             quad9Blocked[host] = now
         }
+        for (listener in quad9Listeners) runCatching { listener(host) }
     }
 
     /** Returns true if Quad9 recently blocked [domain] (or a parent) and no RAM bypass is active. */
@@ -177,5 +187,6 @@ object DomainSessionPolicy {
             quad9Blocked.clear()
         }
         cacheEvictors.clear()
+        quad9Listeners.clear()
     }
 }

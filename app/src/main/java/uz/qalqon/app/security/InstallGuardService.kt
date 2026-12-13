@@ -25,8 +25,11 @@ import uz.qalqon.app.core.History
 import uz.qalqon.app.core.LocalText
 import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.updates.AllowlistUpdater
+import uz.qalqon.app.updates.AppAllowlistUpdater
+import uz.qalqon.app.vpn.AppCategory
 import uz.qalqon.app.vpn.DomainSessionPolicy
 import uz.qalqon.app.vpn.Quad9VpnService
+import uz.qalqon.app.vpn.packageKey
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -162,22 +165,29 @@ class InstallGuardService : AccessibilityService() {
     private val browserEvalSeq = AtomicLong(0L)
     private val browserContentThrottle = AccessibilityScopePolicy.BrowserContentThrottle()
     private var pendingBrowserEvalRunnable: Runnable? = null
-    private var lastObsPkg: String? = null
-    private var lastObsViewId: String? = null
-    private var lastObsRawText: String? = null
-    private var lastObsVisible: Boolean = false
-    private var lastObsFocused: Boolean = false
-    private var lastObsHint: Boolean = false
-    private var lastObsResult: BrowserUrlPolicy.UrlBarObservation? = null
     @Volatile private var lastBrowserPkg: String = ""
     @Volatile private var lastBrowserHost: String = ""
     private val leaveSuppressor = BrowserUrlPolicy.LeaveSuppressor()
+    // DNS may finish after the browser has painted its last frame. Invalidate in
+    // evaluation order, then re-read the active toolbar, never warn from DNS alone.
+    private val onQuad9Block: (String) -> Unit = { blocked ->
+        browserEvalExecutor.execute {
+            browserDecisionCache.evict(blocked)
+            mainHandler.post {
+                if (!connected || browserNotice.isShowing()) return@post
+                if (lastBrowserHost == blocked || lastBrowserHost.endsWith(".$blocked")) {
+                    scheduleTrailingBrowserEval(lastBrowserPkg, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, "", 1L)
+                }
+            }
+        }
+    }
     private var pendingBrowserHideRunnable: Runnable? = null
     private var leaveFallbackRunnable: Runnable? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         connected = true
+        DomainSessionPolicy.registerQuad9Listener(onQuad9Block)
         lastAppliedScope = null
         scopeTargetsResolved = false
         resolvedSnapshot = null
@@ -261,10 +271,11 @@ class InstallGuardService : AccessibilityService() {
                 } else if (!snap.vpnAllowed || !Quad9VpnService.isRunning) {
                     resetBrowserGuardState()
                 }
-                syncAccessibilityScopeAsync(forceRefreshPackages = false)
+                syncAccessibilityScopeAsync(forceRefreshPackages = intent?.action == AppAllowlistUpdater.ACTION_CHANGED)
             }
         }
         val filter = IntentFilter().apply {
+            addAction(AppAllowlistUpdater.ACTION_CHANGED)
             addAction(Quad9VpnService.ACTION_STATE_CHANGED)
             addAction(ProtectionStatus.ACTION_GUARD_CHANGED)
         }
@@ -314,19 +325,21 @@ class InstallGuardService : AccessibilityService() {
             if (isVerifiedSystemInstaller(pkg)) verified.add(pkg)
         }
         val pm = packageManager
-        val browsers = LinkedHashSet<String>()
-        for (pkg in BrowserUrlPolicy.supportedBrowsers()) {
-            val installed = runCatching {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0))
-                } else {
-                    @Suppress("DEPRECATION")
-                    pm.getApplicationInfo(pkg, 0)
-                }
-                true
-            }.getOrDefault(false)
-            if (installed) browsers.add(pkg)
-        }
+        val catalog = AppAllowlistUpdater.active(this)
+        @Suppress("DEPRECATION")
+        val installed = pm.getInstalledApplications(0).map { it.packageName }
+        // An online package name alone is not permission to inspect another app.
+        // Require an Android handler for arbitrary web links for new browsers.
+        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.invalid/"))
+            .addCategory(Intent.CATEGORY_BROWSABLE)
+        @Suppress("DEPRECATION")
+        val handlers = runCatching {
+            pm.queryIntentActivities(webIntent, PackageManager.MATCH_DEFAULT_ONLY or PackageManager.GET_RESOLVED_FILTER)
+                .filter { it.filter?.countDataAuthorities() == 0 }.mapTo(HashSet()) { it.activityInfo.packageName }
+        }.getOrNull().orEmpty()
+        val browsers = catalog.installed(installed, packageName).filter { (pkg, category) ->
+            category == AppCategory.BROWSER && (BrowserUrlPolicy.isSupportedBrowser(pkg) || pkg in handlers)
+        }.keys
         cachedVerifiedInstallers = verified
         cachedInstalledBrowsers = browsers
         scopeTargetsResolved = true
@@ -360,8 +373,9 @@ class InstallGuardService : AccessibilityService() {
         val activeBrowsers = if (snap.vpnExcludedApps.isEmpty()) {
             cachedInstalledBrowsers
         } else {
-            cachedInstalledBrowsers.filterNotTo(LinkedHashSet()) { it in snap.vpnExcludedApps }
+            cachedInstalledBrowsers.filterNotTo(LinkedHashSet()) { packageKey(it) in snap.vpnExcludedApps }
         }
+        if (lastBrowserPkg.isNotEmpty() && lastBrowserPkg !in activeBrowsers) resetBrowserGuardState()
         val nextScope = AccessibilityScopePolicy.resolveScope(
             accepted = snap.accepted,
             guardEnabled = snap.enabled,
@@ -446,7 +460,7 @@ class InstallGuardService : AccessibilityService() {
                     paused = paused,
                     webProtectionEnabled = snap.vpnAllowed,
                     vpnRunning = Quad9VpnService.isRunning,
-                    excludedApp = sourcePkg in snap.vpnExcludedApps
+                    excludedApp = sourcePkg !in cachedInstalledBrowsers || packageKey(sourcePkg) in snap.vpnExcludedApps
                 )
             ) {
                 resetBrowserGuardState()
@@ -459,16 +473,6 @@ class InstallGuardService : AccessibilityService() {
         mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(1L))
     }
 
-    private fun clearUrlBarMemo() {
-        lastObsPkg = null
-        lastObsViewId = null
-        lastObsRawText = null
-        lastObsVisible = false
-        lastObsFocused = false
-        lastObsHint = false
-        lastObsResult = null
-    }
-
     private fun cancelLeaveFallback() {
         leaveFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         leaveFallbackRunnable = null
@@ -478,7 +482,6 @@ class InstallGuardService : AccessibilityService() {
         browserEvalSeq.incrementAndGet()
         browserContentThrottle.reset()
         cancelPendingBrowserEval()
-        clearUrlBarMemo()
         lastBrowserPkg = ""
         lastBrowserHost = ""
         cancelPendingBrowserHide()
@@ -755,7 +758,7 @@ class InstallGuardService : AccessibilityService() {
         }
 
         // Supported browser FUSION-3 operating zone (main domain only; no disk writes or network calls).
-        if (BrowserUrlPolicy.isSupportedBrowser(sourcePkg)) {
+        if (sourcePkg in cachedInstalledBrowsers) {
             val hadDismissState = dismissTracker.hasInFlightDismiss(SystemClock.elapsedRealtime())
             dismissTracker.onNonInstallerActive()
             cancelInFlightScopeRestore()
@@ -769,7 +772,7 @@ class InstallGuardService : AccessibilityService() {
                     paused = paused,
                     webProtectionEnabled = snap.vpnAllowed,
                     vpnRunning = Quad9VpnService.isRunning,
-                    excludedApp = sourcePkg in snap.vpnExcludedApps
+                    excludedApp = sourcePkg !in cachedInstalledBrowsers || packageKey(sourcePkg) in snap.vpnExcludedApps
                 )
             ) {
                 resetBrowserGuardState()
@@ -796,7 +799,7 @@ class InstallGuardService : AccessibilityService() {
                 (browserNotice.isShowing() || lastBrowserHost.isNotEmpty() || leaveFallbackRunnable != null)
             ) {
                 val activePkg = currentActivePackageName()
-                if (BrowserUrlPolicy.shouldResetOnOtherPackage(sourcePkg, activePkg, packageName)) {
+                if (BrowserUrlPolicy.shouldResetOnOtherPackage(sourcePkg, activePkg, packageName, cachedInstalledBrowsers)) {
                     resetBrowserGuardState()
                 }
             }
@@ -1035,7 +1038,7 @@ class InstallGuardService : AccessibilityService() {
         val observation = try {
             val rootPkg = activeRoot.packageName?.toString().orEmpty()
             if (rootPkg != sourcePkg) {
-                if (rootPkg.isNotEmpty() && rootPkg != packageName && !BrowserUrlPolicy.isSupportedBrowser(rootPkg)) {
+                if (rootPkg.isNotEmpty() && rootPkg != packageName && rootPkg !in cachedInstalledBrowsers) {
                     resetBrowserGuardState()
                 }
                 return
@@ -1047,14 +1050,19 @@ class InstallGuardService : AccessibilityService() {
         }
         when (observation) {
             BrowserUrlPolicy.UrlBarObservation.Unavailable -> {
-                if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                    BrowserUrlPolicy.isNonPageBrowserScreen(className)
-                ) {
-                    leaveSuppressor.clearPackage(sourcePkg)
+                if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    if (BrowserUrlPolicy.isNonPageBrowserScreen(className)) {
+                        leaveSuppressor.clearPackage(sourcePkg)
+                    } else {
+                        // Compose may publish the toolbar after the window transition.
+                        // Use a content event so this one retry cannot schedule itself.
+                        scheduleTrailingBrowserEval(sourcePkg, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, className, 180L)
+                    }
                 }
                 return
             }
             BrowserUrlPolicy.UrlBarObservation.NonWebPage -> {
+                browserEvalSeq.incrementAndGet()
                 leaveSuppressor.onBrowserObservation(sourcePkg, observation)
                 if (browserNotice.isShowing()) {
                     val activeShowing = browserNotice.showingDomain()
@@ -1076,7 +1084,7 @@ class InstallGuardService : AccessibilityService() {
         if (leaveSuppressor.onBrowserObservation(sourcePkg, observation)) {
             return
         }
-        if (sourcePkg == lastBrowserPkg && host == lastBrowserHost && browserNotice.isShowing()) {
+        if (sourcePkg == lastBrowserPkg && browserNotice.showingDomain() == host) {
             return
         }
         lastBrowserPkg = sourcePkg
@@ -1087,6 +1095,8 @@ class InstallGuardService : AccessibilityService() {
         val quad9Enabled = Quad9VpnService.isRunning && snap.vpnAllowed
         val aiEnabled = snap.aiEnabled
 
+        // A navigation (even a cache hit) invalidates pending work for the old page.
+        val ticket = browserEvalSeq.incrementAndGet()
         // Fast path on cache hit without thread hop.
         browserDecisionCache.get(host, profile.key, quad9Enabled, aiEnabled)?.let { cached ->
             if (cached.shouldWarn) {
@@ -1100,7 +1110,6 @@ class InstallGuardService : AccessibilityService() {
             return
         }
 
-        val ticket = browserEvalSeq.incrementAndGet()
         val appCtx = applicationContext
         runCatching {
             browserEvalExecutor.execute {
@@ -1135,6 +1144,7 @@ class InstallGuardService : AccessibilityService() {
                     if (!connected || ticket != browserEvalSeq.get()) return@post
                     val postSnap = prefsSnapshot
                     if (!postSnap.accepted || !postSnap.enabled || System.currentTimeMillis() < postSnap.pauseUntil ||
+                        sourcePkg !in cachedInstalledBrowsers || packageKey(sourcePkg) in postSnap.vpnExcludedApps ||
                         !postSnap.vpnAllowed || !Quad9VpnService.isRunning
                     ) {
                         resetBrowserGuardState()
@@ -1160,59 +1170,59 @@ class InstallGuardService : AccessibilityService() {
     }
 
     private fun observeUrlBar(root: AccessibilityNodeInfo, browserPkg: String): BrowserUrlPolicy.UrlBarObservation {
-        var sawNonWebPage = false
-        for (viewId in BrowserUrlPolicy.urlBarViewIds(browserPkg)) {
-            val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(viewId) }.getOrNull() ?: continue
-            var matched: BrowserUrlPolicy.UrlBarObservation.Host? = null
+        if (browserPkg !in cachedInstalledBrowsers || packageKey(browserPkg) in prefsSnapshot.vpnExcludedApps) {
+            return BrowserUrlPolicy.UrlBarObservation.Unavailable
+        }
+        var result: BrowserUrlPolicy.UrlBarObservation = BrowserUrlPolicy.UrlBarObservation.Unavailable
+        fun inspect(node: AccessibilityNodeInfo, id: String) {
+            if (result is BrowserUrlPolicy.UrlBarObservation.Host || node.packageName?.toString() != browserPkg ||
+                !node.isVisibleToUser || node.isPassword
+            ) return
+            // A focused, read-only toolbar button is still displaying the current URL.
+            if (node.isFocused && (node.isEditable || node.className == "android.widget.EditText" || node.isShowingHintText)) return
+            val observation = BrowserUrlPolicy.classifyAddressBar(
+                id, node.text?.toString(), node.contentDescription?.toString(),
+                visible = true, editing = false, hint = node.isShowingHintText
+            )
+            if (observation !is BrowserUrlPolicy.UrlBarObservation.Unavailable) result = observation
+        }
+
+        for (id in BrowserUrlPolicy.urlBarViewIds(browserPkg, verifiedBrowser = true)) {
+            val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull() ?: continue
             for (node in nodes) {
                 try {
-                    if (matched == null) {
-                        val rawText = node.text?.toString()
-                        val vis = node.isVisibleToUser
-                        val foc = node.isFocused
-                        val hint = node.isShowingHintText
-                        val obs = if (lastObsResult != null &&
-                            lastObsPkg == browserPkg &&
-                            lastObsViewId == viewId &&
-                            lastObsRawText == rawText &&
-                            lastObsVisible == vis &&
-                            lastObsFocused == foc &&
-                            lastObsHint == hint
-                        ) {
-                            lastObsResult!!
-                        } else {
-                            BrowserUrlPolicy.classifyUrlBarText(
-                                rawText,
-                                nodeVisible = vis,
-                                nodeFocused = foc,
-                                showingHintText = hint
-                            ).also { computed ->
-                                if (computed !is BrowserUrlPolicy.UrlBarObservation.Unavailable) {
-                                    lastObsPkg = browserPkg
-                                    lastObsViewId = viewId
-                                    lastObsRawText = rawText
-                                    lastObsVisible = vis
-                                    lastObsFocused = foc
-                                    lastObsHint = hint
-                                    lastObsResult = computed
-                                }
-                            }
-                        }
-                        when (obs) {
-                            is BrowserUrlPolicy.UrlBarObservation.Host -> matched = obs
-                            BrowserUrlPolicy.UrlBarObservation.NonWebPage -> sawNonWebPage = true
-                            BrowserUrlPolicy.UrlBarObservation.Unavailable -> Unit
-                        }
-                    }
+                    inspect(node, id)
                 } finally {
                     @Suppress("DEPRECATION")
                     if (Build.VERSION.SDK_INT < 34) node.recycle()
                 }
             }
-            if (matched != null) return matched
+            if (result is BrowserUrlPolicy.UrlBarObservation.Host) return result
         }
-        return if (sawNonWebPage) BrowserUrlPolicy.UrlBarObservation.NonWebPage
-        else BrowserUrlPolicy.UrlBarObservation.Unavailable
+        if (!BrowserUrlPolicy.usesComposeToolbar(browserPkg, verifiedBrowser = true)) return result
+
+        // Android's resource lookup cannot resolve Compose virtual test tags. Walk
+        // metadata only, pruning page containers before ever reading any text.
+        var remaining = 96
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (depth > 18 || node.packageName?.toString() != browserPkg) return
+            val type = node.className?.toString().orEmpty()
+            if (type.contains("WebView") || type.contains("GeckoView") || node.isEditable || node.isPassword) return
+            val id = node.viewIdResourceName
+            if (id != null && BrowserUrlPolicy.isComposeUrlTag(id)) inspect(node, id)
+            for (i in 0 until node.childCount) {
+                if (remaining-- <= 0 || result is BrowserUrlPolicy.UrlBarObservation.Host) return
+                val child = node.getChild(i) ?: continue
+                try {
+                    visit(child, depth + 1)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    if (Build.VERSION.SDK_INT < 34) child.recycle()
+                }
+            }
+        }
+        visit(root, 0)
+        return result
     }
 
     private fun extractUrlBarHost(root: AccessibilityNodeInfo, browserPkg: String): BrowserUrlPolicy.ExtractedHost? =
@@ -1233,7 +1243,6 @@ class InstallGuardService : AccessibilityService() {
         cancelPendingBrowserHide()
         cancelPendingBrowserEval()
         browserContentThrottle.reset()
-        clearUrlBarMemo()
         leaveSuppressor.recordLeave(targetPkg, domain)
         val wasShowing = browserNotice.isShowing()
         browserNotice.hide()
@@ -1255,8 +1264,8 @@ class InstallGuardService : AccessibilityService() {
             val root = rootInActiveWindow ?: return@Runnable
             val stillOnSameSite = try {
                 val pkg = root.packageName?.toString().orEmpty()
-                BrowserUrlPolicy.isSupportedBrowser(pkg) &&
-                    extractUrlBarHost(root, pkg)?.asciiHost == domain
+                pkg == targetPkg && pkg in cachedInstalledBrowsers &&
+                    packageKey(pkg) !in prefsSnapshot.vpnExcludedApps && extractUrlBarHost(root, pkg)?.asciiHost == domain
             } finally {
                 @Suppress("DEPRECATION")
                 if (Build.VERSION.SDK_INT < 34) root.recycle()
@@ -1286,6 +1295,7 @@ class InstallGuardService : AccessibilityService() {
             }
         }
         prefsListener = null
+        DomainSessionPolicy.unregisterQuad9Listener(onQuad9Block)
         unregisterStateReceiver()
         PackageMonitor.unregisterDynamic(this, packageReceiver)
         packageReceiver = null

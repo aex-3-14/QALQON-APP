@@ -1,5 +1,7 @@
 package uz.qalqon.app.updates
 
+import uz.qalqon.app.vpn.packageKey
+
 /** Pure, strict parser and deduplicator for QALQON's updatable VPN protected-app list.
  * Additive to the built-in BrowserPackages and MessengerPackages sets.
  */
@@ -28,9 +30,10 @@ internal object AppAllowlistCodec {
             require(parts.size >= 2 && parts.all { segment.matches(it) }) {
                 "Invalid package name: ${item.take(40)}"
             }
-            require(item !in forbidden) { "Protected system package not allowed: $item" }
-            // Duplicate lines in the remote feed are benign; keep each exact package once.
-            result.add(item)
+            val key = packageKey(item)
+            require(key !in forbidden) { "Protected system package not allowed: $item" }
+            // Duplicate lines in the remote feed are benign; keep one normalized key per package.
+            result.add(key)
             require(result.size <= MAX_ENTRIES) { "Too many app allowlist entries" }
         }
         return result

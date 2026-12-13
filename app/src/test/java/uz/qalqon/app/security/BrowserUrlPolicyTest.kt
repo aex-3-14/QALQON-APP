@@ -14,6 +14,81 @@ import java.util.concurrent.atomic.AtomicLong
 class BrowserUrlPolicyTest {
 
     @Test
+    fun firefoxComposeAndNativeAddressBarsProduceTheSameBlockedHost() {
+        for (pkg in listOf("org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fenix", "org.torproject.torbrowser")) {
+            assertTrue(BrowserUrlPolicy.usesComposeToolbar(pkg))
+            assertTrue("$pkg:id/mozac_browser_toolbar_url_view" in BrowserUrlPolicy.urlBarViewIds(pkg))
+        }
+        val host = "bad.example.org"
+        val url = "https://$host/path?secret=1"
+        val inputs = listOf(
+            Triple("com.android.chrome:id/url_bar", url, null),
+            Triple("org.mozilla.firefox:id/mozac_browser_toolbar_url_view", null, url),
+            Triple("ADDRESSBAR_URL", url, null),
+            Triple("ADDRESSBAR_URL_BOX", null, " $url. Search or enter address"),
+            Triple("ADDRESSBAR_URL_BOX", null, "Title safe.example.net $host. Поиск или ввод адреса"),
+            Triple("MINIMAL_ADDRESS_BAR", null, "Entering text in $host. Double tap to stop")
+        )
+        for ((id, text, description) in inputs) {
+            val observation = BrowserUrlPolicy.classifyAddressBar(id, text, description, true, false, false)
+            assertTrue("$id should expose the host", observation is BrowserUrlPolicy.UrlBarObservation.Host)
+            val extracted = (observation as BrowserUrlPolicy.UrlBarObservation.Host).extracted
+            assertEquals(host, extracted.asciiHost)
+            val decision = BrowserUrlPolicy.evaluateDomain(
+                extracted, "balanced", true, false, BrowserUrlPolicy.DecisionCache(),
+                { false }, { false }, { false }, { false }, { it == host }, { false }
+            )
+            assertTrue(decision.shouldWarn)
+            assertEquals(BrowserUrlPolicy.BlockReason.QUAD9, decision.reason)
+        }
+    }
+
+    @Test
+    fun toolbarFallbackSkipsSearchEditorsTitlesHiddenAndUnverifiedApps() {
+        assertTrue(BrowserUrlPolicy.isComposeUrlTag("ADDRESSBAR_URL_BOX"))
+        assertTrue(BrowserUrlPolicy.isComposeUrlTag("ADDRESSBAR_URL"))
+        for (id in listOf("ADDRESSBAR_TITLE", "ADDRESSBAR_SEARCH_BOX", "ADDRESSBAR_EDIT_MODE", "text", null)) {
+            assertFalse(BrowserUrlPolicy.isComposeUrlTag(id))
+        }
+        val pkg = "com.example.browser"
+        assertTrue(BrowserUrlPolicy.urlBarViewIds(pkg).isEmpty())
+        assertFalse(BrowserUrlPolicy.usesComposeToolbar(pkg))
+        assertTrue("$pkg:id/url_bar" in BrowserUrlPolicy.urlBarViewIds(pkg, verifiedBrowser = true))
+        assertFalse(BrowserUrlPolicy.shouldResetOnOtherPackage("android", pkg, "self", setOf(pkg)))
+        val id = "ADDRESSBAR_URL_BOX"
+        for ((visible, editing, hint) in listOf(Triple(false, false, false), Triple(true, true, false), Triple(true, false, true))) {
+            assertFalse(BrowserUrlPolicy.classifyAddressBar(
+                id, null, "unsafe.example.org. Search", visible, editing, hint
+            ) is BrowserUrlPolicy.UrlBarObservation.Host)
+        }
+        assertFalse(BrowserUrlPolicy.classifyAddressBar(
+            id, null, "Search or enter address", true, false, false
+        ) is BrowserUrlPolicy.UrlBarObservation.Host)
+    }
+
+    @Test
+    fun lateQuad9BlockEvictsEarlierSafeSubdomainAndUnregisters() {
+        val cache = BrowserUrlPolicy.DecisionCache()
+        val host = "login.example.org"
+        val safe = BrowserUrlPolicy.EvaluationResult(host, false, BrowserUrlPolicy.BlockReason.NONE)
+        cache.put(host, "balanced", true, safe)
+        val listener: (String) -> Unit = { cache.evict(it) }
+        DomainSessionPolicy.resetForTest()
+        try {
+            DomainSessionPolicy.registerQuad9Listener(listener)
+            DomainSessionPolicy.recordQuad9Block("example.org")
+            assertNull(cache.get(host, "balanced", true))
+            assertTrue(DomainSessionPolicy.isQuad9Blocked(host))
+            DomainSessionPolicy.unregisterQuad9Listener(listener)
+            cache.put(host, "balanced", true, safe)
+            DomainSessionPolicy.recordQuad9Block(host)
+            assertNotNull(cache.get(host, "balanced", true))
+        } finally {
+            DomainSessionPolicy.resetForTest()
+        }
+    }
+
+    @Test
     fun onlyLimitedSupportedBrowsersAreAllowedInAccessibilityZone() {
         val expectedSupported = listOf(
             "com.android.chrome",

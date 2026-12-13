@@ -236,10 +236,9 @@ class Quad9VpnService : VpnService() {
                             val outcome = AllowlistUpdater.checkNow(this)
                             DebugLog.info(this, "VPN", "Initial website-list check: ${outcome.take(110)}")
                         }
-                        if (!AppAllowlistUpdater.hasValidSnapshot(this) &&
-                            !ThreatUpdater.isAppInCooldown(this)) {
+                        if (!AppAllowlistUpdater.hasValidSnapshot(this)) {
                             val appOutcome = AppAllowlistUpdater.checkNow(this)
-                            DebugLog.info(this, "VPN", "Initial app-list check: ${appOutcome.take(110)}")
+                            DebugLog.info(this, "VPN", "Initial app-list check: ${appOutcome}")
                         }
                     }
                     if (ticket != generation.get() || !starting || Prefs.isPaused(this))
@@ -252,9 +251,9 @@ class Quad9VpnService : VpnService() {
                     val excluded = Prefs.vpnExcludedApps(this)
                     val includedMessengers = Prefs.vpnIncludedMessengers(this)
                     val quad9ForAllMessengers = Prefs.quad9ForMessengers(this)
-                    val selected = ProtectedPackages.effective(
+                    val catalog = AppAllowlistUpdater.active(this)
+                    val selected = catalog.effective(
                         installedNames,
-                        AppAllowlistUpdater.active(this),
                         excluded,
                         packageName,
                         includedMessengers,
@@ -264,24 +263,12 @@ class Quad9VpnService : VpnService() {
                     val uidToPackages = installedApps
                         .groupBy({ it.uid }, { it.packageName })
                         .mapValues { it.value.toSet() }
-                    val effectiveExcludedForUidMap = if (canAttributePerUid) {
-                        excluded
-                    } else if (quad9ForAllMessengers) {
-                        excluded
-                    } else {
-                        excluded + (MessengerPackages.supported - includedMessengers)
-                    }
-                    val resolvedMessengerPackagesByUid = TrustedMessengerDns.buildVerifiedUidMap(
-                        uidToPackages,
-                        effectiveExcludedForUidMap
-                    )
+                    val resolvedMessengerPackagesByUid = if (canAttributePerUid) {
+                        TrustedMessengerDns.buildVerifiedUidMap(uidToPackages, excluded, catalog)
+                    } else emptyMap()
                     val needsQuad9 = selected.any {
-                        it !in MessengerPackages.supported ||
-                            ProtectedPackages.isQuad9EnabledForMessenger(
-                                it,
-                                quad9ForAllMessengers,
-                                includedMessengers
-                            )
+                        catalog.category(it) == AppCategory.BROWSER ||
+                            quad9ForAllMessengers || packageKey(it) in includedMessengers
                     }
                     val reachable = if (selected.isNotEmpty() && needsQuad9) {
                         client.request(probe) != null
@@ -327,7 +314,7 @@ class Quad9VpnService : VpnService() {
                         }
                         val adopted = establishTunnel(
                             selected = selected,
-                            browserUids = BrowserFlowPolicy.browserUids(uidToPackages, selected),
+                            browserUids = BrowserFlowPolicy.browserUids(uidToPackages, selected, catalog),
                             resolvedMessengerPackagesByUid = resolvedMessengerPackagesByUid,
                             preflightClient = if (reachable) client else null
                         )

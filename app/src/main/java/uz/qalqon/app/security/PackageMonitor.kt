@@ -13,7 +13,6 @@ import uz.qalqon.app.core.DebugLog
 import uz.qalqon.app.core.History
 import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.updates.AppAllowlistUpdater
-import uz.qalqon.app.vpn.ProtectedPackages
 import uz.qalqon.app.vpn.Quad9VpnService
 import java.util.concurrent.ConcurrentHashMap
 
@@ -53,6 +52,7 @@ object PackageMonitor {
 
     fun registerDynamic(
         context: Context,
+        observeOnly: Boolean = false,
         onPackageChanged: ((String) -> Unit)? = null
     ): BroadcastReceiver? {
         val receiver = object : BroadcastReceiver() {
@@ -61,6 +61,12 @@ object PackageMonitor {
                 val pkg = intent.data?.schemeSpecificPart
                 if (!isValidPackage(ctx, pkg)) return
                 val name = pkg!!
+                if (observeOnly) {
+                    if (!intent.getBooleanExtra(Intent.EXTRA_REPLACING, false) || action == Intent.ACTION_PACKAGE_REPLACED) {
+                        onPackageChanged?.invoke(name)
+                    }
+                    return
+                }
                 when (action) {
                     Intent.ACTION_PACKAGE_ADDED -> {
                         if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
@@ -115,22 +121,16 @@ object PackageMonitor {
         return true
     }
 
-    fun handlePackageAddedOrReplaced(context: Context, pkg: String, isUpdate: Boolean = false) {
-        val appCtx = context.applicationContext
-        if (!Prefs.accepted(appCtx) || !isValidPackage(appCtx, pkg)) return
-        if (!shouldProcess(recentAdds, pkg)) return
-
-        // If a newly installed protected app is enabled by policy while VPN is live,
-        // reconfigure the per-app VPN so it doesn't bypass DNS filtering.
-        if (!Prefs.isPaused(appCtx) && Quad9VpnService.isRunning && Prefs.vpnAllowed(appCtx) &&
-            pkg in ProtectedPackages.supported(AppAllowlistUpdater.active(appCtx)) &&
-            !ProtectedPackages.isExcludedByPolicy(
+    // Rebuild the UID maps on removal as well, without deleting the user's choices.
+    private fun refreshVpnForPackage(appCtx: Context, pkg: String) {
+        if (!Prefs.isPaused(appCtx) && (Quad9VpnService.isRunning || Quad9VpnService.isStarting) && Prefs.vpnAllowed(appCtx) &&
+            AppAllowlistUpdater.active(appCtx).category(pkg)?.isExcludedByPolicy(
                 pkg,
                 Prefs.vpnExcludedApps(appCtx),
                 Prefs.vpnIncludedMessengers(appCtx),
                 quad9ForAllMessengers = Prefs.quad9ForMessengers(appCtx),
                 canAttributePerUid = Build.VERSION.SDK_INT >= 29
-            )) {
+            ) == false) {
             runCatching {
                 appCtx.startService(
                     Intent(appCtx, Quad9VpnService::class.java)
@@ -138,6 +138,14 @@ object PackageMonitor {
                 )
             }
         }
+    }
+
+    fun handlePackageAddedOrReplaced(context: Context, pkg: String, isUpdate: Boolean = false) {
+        val appCtx = context.applicationContext
+        if (!Prefs.accepted(appCtx) || !isValidPackage(appCtx, pkg)) return
+        if (!shouldProcess(recentAdds, pkg)) return
+
+        refreshVpnForPackage(appCtx, pkg)
         if (!Prefs.isOnboarded(appCtx) || Prefs.isPaused(appCtx) || !Prefs.backgroundScan(appCtx)) return
         val queued = PostInstallQueue.enqueue(appCtx, pkg, isUpdate)
         if (queued) {
@@ -158,6 +166,7 @@ object PackageMonitor {
         val appCtx = context.applicationContext
         if (!isValidPackage(appCtx, pkg)) return
         if (!shouldProcess(recentRemovals, pkg)) return
+        refreshVpnForPackage(appCtx, pkg)
         runCatching { PostInstallQueue.remove(appCtx, pkg) }
             .onFailure { DebugLog.error(appCtx, "Uninstall", "Failed to remove queued scan item", it) }
         runCatching { PostInstallVersionStore.remove(appCtx, pkg) }

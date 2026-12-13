@@ -77,9 +77,11 @@ Quad9 receives only the permitted DNS domain queries sent to it and standard con
 
 ## 6. GitHub Allowlist Downloads
 
-When automatic updates are enabled (or when you tap **Update now** / start Website Protection before lists are downloaded), QALQON fetches two plain-text configuration lists over HTTPS from GitHub (`aex-3-14/QALQON-Allowlist`):
-- `allowlist.txt` — approved website domains for optional browser filtering;
-- `app-allowlist.txt` — additional supported browser/messenger package names for the per-app DNS VPN.
+QALQON downloads three plain-text lists over HTTPS from GitHub (`aex-3-14/QALQON-Allowlist`) when automatic updates are enabled or you tap **Update now**. Website Protection can also fetch missing lists on startup when automatic updates are enabled.
+
+- `allowlist.txt` contains approved website domains for optional browser filtering.
+- `browser-allowlist.txt` identifies additional browsers for the per-app VPN. The accessibility guard also requires Android to recognize new browsers as general web link handlers.
+- `messenger-allowlist.txt` identifies additional messengers for the per-app VPN and individual Quad9 settings.
 
 GitHub receives standard HTTPS request metadata (your IP address, requested URL, and `User-Agent: QALQON/<version>`). QALQON never sends installed app lists, APK bytes, scan findings, or file codes to GitHub. See GitHub's privacy statement: <https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement>.
 

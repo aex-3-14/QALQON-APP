@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.5be (2026-12-13) — Beta-Experimental
+
+- Added Firefox Compose address-bar detection, alternative browser toolbar IDs and a recheck for delayed Quad9 blocks.
+- Split browser and messenger updates into independent feeds. Both VPN settings screens and the running VPN use the same deduplicated installed packages and categories.
+- Preserved per-app Quad9 choices when switching the global setting and removed the 100-app limit on saved choices and exclusions.
+
 ## 1.0.4be (2026-12-13) — Beta-Experimental
 
 - **Opt-In Advanced Per-App VPN Relay (`AdvancedTunnel`, `BrowserFlowPolicy`, `Quad9VpnService`, `vpn-engine/`):** Added experimental Android 10+ Advanced Web Protection mode using a local gVisor TCP/UDP relay (`app/libs/relay.aar`, built from `vpn-engine/`) over protected sockets. Enforces a bounded RAM DNS-answer flow allowlist (`BrowserFlowPolicy`, up to 4,096 addresses for 1–300 s, rejecting external port 53/853 and fallback resolver IPs for recognized browser UIDs while exempting LAN destinations and preserving messenger routing), with automatic fallback to Regular mode on relay failure, a Home screen `Regular`/`Advanced` chip selector under Web protection (`HomeUi`, `MainUiComponents`, `SettingsUi`, `MainActions`, `MainActivity`, `Prefs`), updated shield-lock icon (`UiKit`), and `BrowserFlowPolicyTest`.

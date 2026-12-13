@@ -1,66 +1,82 @@
 package uz.qalqon.app.vpn
 
-/** Browsers plus messenger packages whose embedded web views are to be DNS filtered.
- * Combines the built-in catalogs with the optional online app-allowlist feed without duplicates.
- * Pure Kotlin (no Android runtime dependency) so standalone policy tests compile directly.
- * Must use exact package names, never package-name substring checks.
- */
-internal object ProtectedPackages {
-    val supported: Set<String> = BrowserPackages.supported + MessengerPackages.supported
-    fun supported(online: Set<String>): Set<String> =
-        if (online.isEmpty()) supported
-        else LinkedHashSet<String>(supported.size + online.size).apply {
-            addAll(supported)
-            addAll(online)
-        }
-    fun installed(packages: Collection<String>): Set<String> =
-        packages.filterTo(LinkedHashSet()) { it in supported }
-    fun installed(packages: Collection<String>, online: Set<String>): Set<String> {
-        val allowed = supported(online)
-        return packages.filterTo(LinkedHashSet()) { it in allowed }
-    }
+import java.util.Locale
+
+/** Comparison key only. Android APIs must receive PackageManager's original spelling. */
+internal fun packageKey(name: String): String = name.trim().lowercase(Locale.ROOT)
+
+internal enum class AppCategory {
+    BROWSER, MESSENGER;
+
+    fun isQuad9EnabledForMessenger(
+        packageName: String,
+        quad9ForAllMessengers: Boolean,
+        includedMessengers: Set<String>
+    ): Boolean = this == MESSENGER &&
+        (quad9ForAllMessengers || packageKey(packageName) in includedMessengers)
+
     fun isExcludedByPolicy(
         packageName: String,
         excluded: Set<String>,
         includedMessengers: Set<String> = emptySet(),
         quad9ForAllMessengers: Boolean = false,
         canAttributePerUid: Boolean = true
-    ): Boolean {
-        if (packageName in excluded) return true
-        if (!canAttributePerUid && packageName in MessengerPackages.supported) {
-            return !quad9ForAllMessengers && packageName !in includedMessengers
+    ): Boolean = packageKey(packageName) in excluded ||
+        (!canAttributePerUid && this == MESSENGER &&
+            !isQuad9EnabledForMessenger(packageName, quad9ForAllMessengers, includedMessengers))
+}
+
+/** Built-ins keep their policy. A new package in both feeds gets browser protection. */
+internal class ProtectedPackages(
+    onlineBrowsers: Set<String> = emptySet(),
+    onlineMessengers: Set<String> = emptySet()
+) {
+    private companion object {
+        fun MutableMap<String, AppCategory>.add(names: Set<String>, category: AppCategory) {
+            for (name in names) {
+                val key = packageKey(name)
+                if (key.isNotEmpty()) putIfAbsent(key, category)
+            }
         }
-        return false
+
+        val defaults = buildMap<String, AppCategory> {
+            add(BrowserPackages.supported, AppCategory.BROWSER)
+            add(MessengerPackages.supported, AppCategory.MESSENGER)
+        }
     }
 
-    fun isQuad9EnabledForMessenger(
-        packageName: String,
-        quad9ForAllMessengers: Boolean,
-        includedMessengers: Set<String>
-    ): Boolean =
-        packageName in MessengerPackages.supported &&
-            (quad9ForAllMessengers || packageName in includedMessengers)
+    private val categories = buildMap<String, AppCategory> {
+        putAll(defaults)
+        add(onlineBrowsers, AppCategory.BROWSER)
+        add(onlineMessengers, AppCategory.MESSENGER)
+    }
+
+    val size get() = categories.size
+    val additionalCount get() = size - defaults.size
+
+    fun category(name: String): AppCategory? = categories[packageKey(name)]
+
+    /** Both settings screens and the VPN consume this same de-duplicated, installed-only snapshot. */
+    fun installed(packages: Collection<String>, selfPackage: String? = null): Map<String, AppCategory> {
+        val seen = HashSet<String>()
+        val self = selfPackage?.let(::packageKey)
+        return buildMap {
+            for (name in packages) {
+                val key = packageKey(name)
+                val category = categories[key] ?: continue
+                if (key != self && seen.add(key)) put(name.trim(), category)
+            }
+        }
+    }
 
     fun effective(
         installed: Collection<String>,
-        online: Set<String>,
         excluded: Set<String>,
         selfPackage: String? = null,
         includedMessengers: Set<String> = emptySet(),
         quad9ForAllMessengers: Boolean = false,
         canAttributePerUid: Boolean = true
-    ): Set<String> {
-        val allowed = supported(online)
-        return installed.filterTo(LinkedHashSet()) {
-            it in allowed &&
-                !isExcludedByPolicy(
-                    packageName = it,
-                    excluded = excluded,
-                    includedMessengers = includedMessengers,
-                    quad9ForAllMessengers = quad9ForAllMessengers,
-                    canAttributePerUid = canAttributePerUid
-                ) &&
-                it != selfPackage
-        }
-    }
+    ): Set<String> = installed(installed, selfPackage).filterNot { (name, category) ->
+        category.isExcludedByPolicy(name, excluded, includedMessengers, quad9ForAllMessengers, canAttributePerUid)
+    }.keys
 }

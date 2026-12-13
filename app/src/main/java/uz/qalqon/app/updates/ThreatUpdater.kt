@@ -15,7 +15,7 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import uz.qalqon.app.core.Prefs
-import uz.qalqon.app.vpn.ProtectedPackages
+import uz.qalqon.app.updates.AppAllowlistUpdater.Status
 import uz.qalqon.app.vpn.Quad9VpnService
 import uz.qalqon.app.vpn.UnderlyingNetwork
 import java.security.SecureRandom
@@ -110,8 +110,8 @@ object ThreatUpdater {
     internal fun isDnsInCooldown(c: Context): Boolean =
         System.currentTimeMillis() < prefs(c).getLong("dns_next_allowed_at", 0L)
 
-    internal fun isAppInCooldown(c: Context): Boolean =
-        System.currentTimeMillis() < prefs(c).getLong("app_next_allowed_at", 0L)
+    internal fun nextAllowedAt(c: Context, key: String): Long =
+        prefs(c).getLong("${key}_next_allowed_at", 0L)
 
     internal data class ManualCheckState(
         val lastAttemptMs: Long,
@@ -252,8 +252,7 @@ object ThreatUpdater {
         val now = System.currentTimeMillis()
         val dnsNext = if (!AllowlistUpdater.hasValidSnapshot(c))
             (prefs(c).getLong("dns_next_allowed_at", 0L) - now).coerceAtLeast(0L) else Long.MAX_VALUE
-        val appNext = if (!AppAllowlistUpdater.hasValidSnapshot(c))
-            (prefs(c).getLong("app_next_allowed_at", 0L) - now).coerceAtLeast(0L) else Long.MAX_VALUE
+        val appNext = AppAllowlistUpdater.nextRetryDelayMillis(c, now)
         val soonest = minOf(dnsNext, appNext)
         return if (soonest == Long.MAX_VALUE) 0L else soonest
     }
@@ -382,16 +381,15 @@ object ThreatUpdater {
     }
 
     /** An updated routing list also takes effect when the requesting Activity has closed. */
-    internal fun refreshAppList(c: Context, manual: Boolean = false): String {
+    internal fun refreshAppList(c: Context, manual: Boolean = false): Set<Status> {
         val before = AppAllowlistUpdater.active(c)
         val result = AppAllowlistUpdater.checkNow(c, manual)
-        if (result.startsWith("Updated ") && (Quad9VpnService.isRunning || Quad9VpnService.isStarting) &&
+        if (Status.UPDATED in result && (Quad9VpnService.isRunning || Quad9VpnService.isStarting) &&
             Prefs.vpnAllowed(c) && !Prefs.isPaused(c)) {
             @Suppress("DEPRECATION")
             val installed = runCatching { c.packageManager.getInstalledApplications(0).map { it.packageName } }
                 .getOrElse { return result }
-            if (ProtectedPackages.installed(installed, before) !=
-                ProtectedPackages.installed(installed, AppAllowlistUpdater.active(c))) {
+            if (before.installed(installed) != AppAllowlistUpdater.active(c).installed(installed)) {
                 runCatching { c.startService(Intent(c, Quad9VpnService::class.java)
                     .setAction(Quad9VpnService.ACTION_RECONFIGURE)) }
             }
@@ -423,7 +421,7 @@ class AllowlistUpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx
         if (isStopped) return Result.success()
         val appResult = ThreatUpdater.refreshAppList(ctx)
         if (isStopped) return Result.success()
-        if (dnsResult == ThreatUpdater.OFFLINE || appResult == ThreatUpdater.OFFLINE) {
+        if (dnsResult == ThreatUpdater.OFFLINE || Status.OFFLINE in appResult) {
             val delay = ThreatUpdater.recordOfflineDeferral(ctx)
             val policy = if (isOfflineRetry) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
             ThreatUpdater.scheduleOfflineRetry(ctx, delay, policy)

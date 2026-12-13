@@ -24,6 +24,13 @@ internal object BrowserUrlPolicy {
         ".local", ".lan", ".home", ".arpa", ".internal", ".localhost", ".localdomain", ".corp", ".intranet"
     )
 
+    private val mozillaBrowsers = setOf(
+        "org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fenix", "org.torproject.torbrowser"
+    )
+    // Mozilla Android Components BrowserToolbarTestTags. These are virtual node IDs,
+    // not Android resource names. Never inspect ADDRESSBAR_TITLE or the search editor.
+    private val composeUrlTags = setOf("ADDRESSBAR_URL", "ADDRESSBAR_URL_BOX", "MINIMAL_ADDRESS_BAR")
+
     private val URL_BAR_VIEW_IDS: Map<String, List<String>> = buildMap {
         val chromiumUrlBarBrowsers = listOf(
             "com.android.chrome",
@@ -40,18 +47,12 @@ internal object BrowserUrlPolicy {
             put(pkg, listOf("$pkg:id/url_bar"))
         }
 
-        val mozillaBrowsers = listOf(
-            "org.mozilla.firefox",
-            "org.mozilla.firefox_beta",
-            "org.mozilla.fenix",
-            "org.torproject.torbrowser"
-        )
         for (pkg in mozillaBrowsers) {
             put(pkg, listOf("$pkg:id/mozac_browser_toolbar_url_view", "$pkg:id/url_bar_title"))
         }
 
         for (pkg in listOf("com.sec.android.app.sbrowser", "com.sec.android.app.sbrowser.beta")) {
-            put(pkg, listOf("$pkg:id/location_bar_edit_text"))
+            put(pkg, listOf("$pkg:id/location_bar_edit_text", "$pkg:id/location_bar_url", "$pkg:id/url_bar"))
         }
 
         put(
@@ -64,7 +65,7 @@ internal object BrowserUrlPolicy {
         )
 
         for (pkg in listOf("com.opera.browser", "com.opera.mini.native", "com.opera.touch")) {
-            put(pkg, listOf("$pkg:id/url_field", "$pkg:id/address_bar_edit_text"))
+            put(pkg, listOf("$pkg:id/url_field", "$pkg:id/address_bar_edit_text", "$pkg:id/url_bar"))
         }
 
         put("com.duckduckgo.mobile.android", listOf("com.duckduckgo.mobile.android:id/omnibarTextInput"))
@@ -73,9 +74,6 @@ internal object BrowserUrlPolicy {
 
     fun isSupportedBrowser(packageName: String?): Boolean =
         !packageName.isNullOrEmpty() && packageName in BrowserPackages.supported && packageName in URL_BAR_VIEW_IDS
-
-    fun supportedBrowsers(): Set<String> =
-        URL_BAR_VIEW_IDS.keys.filterTo(LinkedHashSet()) { it in BrowserPackages.supported }
 
     fun isBrowserGuardActive(
         accepted: Boolean,
@@ -87,8 +85,16 @@ internal object BrowserUrlPolicy {
     ): Boolean =
         accepted && guardEnabled && !paused && webProtectionEnabled && vpnRunning && !excludedApp
 
-    fun urlBarViewIds(packageName: String): List<String> =
-        URL_BAR_VIEW_IDS[packageName].orEmpty()
+    fun urlBarViewIds(packageName: String, verifiedBrowser: Boolean = false): List<String> =
+        URL_BAR_VIEW_IDS[packageName] ?: if (verifiedBrowser) {
+            listOf("url_bar", "mozac_browser_toolbar_url_view", "location_bar_edit_text",
+                "url_field", "address_bar_edit_text", "omnibarTextInput").map { "$packageName:id/$it" }
+        } else emptyList()
+
+    fun usesComposeToolbar(packageName: String, verifiedBrowser: Boolean = false): Boolean =
+        packageName in mozillaBrowsers || (verifiedBrowser && packageName !in URL_BAR_VIEW_IDS)
+
+    fun isComposeUrlTag(id: String?): Boolean = id in composeUrlTags
 
     data class ExtractedHost(
         val asciiHost: String,
@@ -304,6 +310,33 @@ internal object BrowserUrlPolicy {
         return UrlBarObservation.NonWebPage
     }
 
+    /** Only called for an exact, package-scoped toolbar ID. Firefox Origin clears its
+     * child semantics and exposes "[title] URL. localized hint" on the display box. */
+    fun classifyAddressBar(
+        viewId: String,
+        text: String?,
+        description: String?,
+        visible: Boolean,
+        editing: Boolean,
+        hint: Boolean
+    ): UrlBarObservation {
+        val direct = classifyUrlBarText(text, visible, editing, hint)
+        if (!visible || editing || hint || direct is UrlBarObservation.Host ||
+            description.isNullOrBlank() || description.length > MAX_URL_BAR_CHARS
+        ) return direct
+
+        val value = description.trim()
+        val address = when (viewId) {
+            "ADDRESSBAR_URL_BOX" -> if (". " in value) {
+                value.substringBeforeLast(". ").substringAfterLast(' ')
+            } else value
+            // The minimal toolbar interpolates a single registrable domain into a localized label.
+            "MINIMAL_ADDRESS_BAR" -> value.split(' ').singleOrNull { extractHostname(it) != null }
+            else -> if (text.isNullOrBlank()) value else null
+        }
+        return address?.let { classifyUrlBarText(it, true, false) } ?: direct
+    }
+
     fun isNonPageBrowserScreen(className: String?): Boolean {
         val raw = className?.trim().orEmpty()
         if (raw.isEmpty()) return false
@@ -323,8 +356,10 @@ internal object BrowserUrlPolicy {
             "tabsactivity" in simple
     }
 
-    fun shouldResetOnOtherPackage(sourcePkg: String, activePkg: String, selfPkg: String): Boolean =
-        activePkg.isNotEmpty() && activePkg != selfPkg && !isSupportedBrowser(activePkg)
+    fun shouldResetOnOtherPackage(
+        sourcePkg: String, activePkg: String, selfPkg: String,
+        browsers: Set<String> = BrowserPackages.supported
+    ): Boolean = activePkg.isNotEmpty() && activePkg != selfPkg && activePkg !in browsers
 
     internal class LeaveSuppressor {
         private val lock = Any()

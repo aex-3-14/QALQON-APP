@@ -46,9 +46,13 @@ internal class BrowserFlowPolicy(
             "2001:4860:4860::8888", "2001:4860:4860::8844"
         ).mapTo(HashSet()) { InetAddress.getByName(it) }
 
-        fun browserUids(packages: Map<Int, Set<String>>, selected: Set<String>): Set<Int> =
+        fun browserUids(
+            packages: Map<Int, Set<String>>,
+            selected: Set<String>,
+            catalog: ProtectedPackages = ProtectedPackages()
+        ): Set<Int> =
             packages.filter { (uid, names) ->
-                uid > 0 && names.isNotEmpty() && names.all { it in selected && it in BrowserPackages.supported }
+                uid > 0 && names.isNotEmpty() && names.all { it in selected && catalog.category(it) == AppCategory.BROWSER }
             }.keys
     }
 }

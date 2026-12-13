@@ -20,7 +20,7 @@ internal object BrowserDnsPolicy {
     ): UpstreamMode {
         if (callingMessengerPackages.isEmpty()) return UpstreamMode.QUAD9
         if (quad9ForAllMessengers) return UpstreamMode.QUAD9
-        val useQuad9 = callingMessengerPackages.any { it in quad9EnabledMessengers }
+        val useQuad9 = callingMessengerPackages.any { packageKey(it) in quad9EnabledMessengers }
         return if (useQuad9) UpstreamMode.QUAD9 else UpstreamMode.SYSTEM_DNS
     }
 

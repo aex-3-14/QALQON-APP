@@ -14,6 +14,7 @@ import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.security.ManualScanWorker
 import uz.qalqon.app.security.ScanMemoryGuard
 import uz.qalqon.app.updates.AllowlistUpdater
+import uz.qalqon.app.updates.AppAllowlistUpdater.Status
 import uz.qalqon.app.updates.ThreatUpdater
 import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.Quad9VpnService
@@ -282,10 +283,10 @@ internal fun MainActivity.updateThreats() {
         runOnUiThread {
             protectionUpdateRunning = false
             if (!isFinishing && !isDestroyed) {
-                val appsChanged = appAllowlist.startsWith("Updated ")
-                val deferred = allowlist == ThreatUpdater.DEFERRED || appAllowlist == ThreatUpdater.DEFERRED
+                val appsChanged = Status.UPDATED in appAllowlist
+                val deferred = allowlist == ThreatUpdater.DEFERRED || Status.DEFERRED in appAllowlist
                 val allowFail = allowlist.startsWith("Allowlist check failed") ||
-                    appAllowlist.startsWith("App allowlist check failed")
+                    Status.FAILED in appAllowlist
                 val websiteChanged = allowlist.startsWith("Updated ")
 
                 val notice = when {

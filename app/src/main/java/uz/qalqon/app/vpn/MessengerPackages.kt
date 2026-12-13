@@ -1,6 +1,6 @@
 package uz.qalqon.app.vpn
 
-/** Explicitly supported Telegram clients, including third-party forks.
+/** Built-in messenger packages, including third-party Telegram clients.
  * Inclusion in this catalog is not an endorsement or a malware trust decision.
  * The DNS-only VPN cannot distinguish embedded WebView traffic from app messaging
  * using Android per-app routing; both share a UID and routing policy.
@@ -24,6 +24,4 @@ internal object MessengerPackages {
         "com.viber.voip",                                // Viber
         "com.discord"                                    // Discord
     )
-    fun installed(packages: Collection<String>): Set<String> =
-        packages.filterTo(LinkedHashSet()) { it in supported }
 }

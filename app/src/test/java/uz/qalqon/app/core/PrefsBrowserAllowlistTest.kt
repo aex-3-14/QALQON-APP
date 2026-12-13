@@ -9,6 +9,18 @@ import java.lang.reflect.Proxy
 
 class PrefsBrowserAllowlistTest {
 
+    @Test
+    fun legacyMixedCaseSelectionsSurviveFeedChangesAndDeduplicate() {
+        val choices = (1..120).map { "net.chat.app$it" }
+        val saved = fakePrefs(mapOf(
+            "vpn_included_messengers" to (choices + " NET.CHAT.APP1 " + " com.iMe.android ").joinToString(","),
+            "vpn_exclusions" to " org.Firefox.Test, ORG.firefox.test , , com.exteragram.messenger.FOSS "
+        ))
+        assertEquals(choices.toSet() + "com.ime.android", Prefs.readVpnIncludedMessengers(saved))
+        assertEquals(setOf("org.firefox.test", "com.exteragram.messenger.foss"), Prefs.readVpnExcludedApps(saved))
+    }
+
+
     private fun fakePrefs(initial: Map<String, Any?> = emptyMap()): SharedPreferences {
         val data = HashMap(initial)
         return Proxy.newProxyInstance(

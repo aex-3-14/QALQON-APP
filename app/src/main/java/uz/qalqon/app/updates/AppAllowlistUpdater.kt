@@ -1,11 +1,14 @@
 package uz.qalqon.app.updates
 
 import android.content.Context
+import android.content.Intent
 import android.util.AtomicFile
 import uz.qalqon.app.BuildConfig
 import uz.qalqon.app.core.DebugLog
-import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.core.History
+import uz.qalqon.app.core.Prefs
+import uz.qalqon.app.updates.AppAllowlistUpdater.Status
+import uz.qalqon.app.vpn.ProtectedPackages
 import java.io.File
 import java.net.Proxy
 import java.net.URL
@@ -13,16 +16,45 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
-/** Updatable list of additional browser/messenger package names for local DNS-only VPN routing.
- * Retained alongside the built-in BrowserPackages and MessengerPackages catalogs.
- */
-object AppAllowlistUpdater {
-    private const val SOURCE = "https://raw.githubusercontent.com/aex-3-14/QALQON-Allowlist/main/app-allowlist.txt"
-    private const val MAX_BYTES = 500_000
-    private val lock = Any()
+/** Each source has its own snapshot, validator, retry budget and freshness clock. */
+internal object AppAllowlistUpdater {
+    const val ACTION_CHANGED = "uz.qalqon.security.APP_LISTS_CHANGED"
+    private const val BASE = "https://raw.githubusercontent.com/aex-3-14/QALQON-Allowlist/main/"
+    private val browser = PackageFeed("browser", BASE + "browser-allowlist.txt")
+    private val messenger = PackageFeed("messenger", BASE + "messenger-allowlist.txt")
+    private val feeds = listOf(browser, messenger)
     private val preloadStarted = AtomicBoolean(false)
-    @Volatile private var cache: Set<String>? = null
-    @Volatile private var cacheValid: Boolean = false
+    private val catalogLock = Any()
+    @Volatile private var cache: ProtectedPackages? = null
+
+    fun active(c: Context): ProtectedPackages = cache ?: synchronized(catalogLock) {
+        cache ?: ProtectedPackages(browser.active(c), messenger.active(c)).also { cache = it }
+    }
+
+    fun count(c: Context) = active(c).additionalCount
+    fun hasValidSnapshot(c: Context) = feeds.all { it.hasValidSnapshot(c) }
+    fun lastCheck(c: Context) = feeds.minOf { it.lastCheck(c) }
+    fun lastError(c: Context) = feeds.firstNotNullOfOrNull { it.lastError(c).ifBlank { null } }.orEmpty()
+    fun nextRetryDelayMillis(c: Context, now: Long): Long = feeds
+        .filterNot { it.hasValidSnapshot(c) }
+        .minOfOrNull { (ThreatUpdater.nextAllowedAt(c, it.key) - now).coerceAtLeast(0L) } ?: Long.MAX_VALUE
+
+    enum class Status { UPDATED, UNCHANGED, FAILED, DEFERRED, OFFLINE }
+
+    @Synchronized
+    fun checkNow(c: Context, manual: Boolean = false): Set<Status> {
+        // Readers keep the previous catalog until both independent checks finish.
+        active(c)
+        val results = feeds.mapTo(mutableSetOf()) { it.checkNow(c, manual) }
+        if (Status.UPDATED in results) {
+            synchronized(catalogLock) {
+                cache = ProtectedPackages(browser.active(c), messenger.active(c))
+            }
+            c.sendBroadcast(Intent(ACTION_CHANGED).setPackage(c.packageName))
+        }
+        return results
+    }
+
     fun preloadAsync(c: Context) {
         if (cache != null || !preloadStarted.compareAndSet(false, true)) return
         val appCtx = c.applicationContext
@@ -37,15 +69,33 @@ object AppAllowlistUpdater {
             priority = Thread.MIN_PRIORITY
         }.start()
     }
-    private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("qalqon_app_allowlist", Context.MODE_PRIVATE)
-    private fun file(c: Context) = File(c.applicationContext.filesDir, "vpn-app-allowlist.txt")
-    fun count(c: Context) = active(c).size
+}
+
+private class PackageFeed(val key: String, private val source: String) {
+    private companion object { const val MAX_BYTES = 500_000 }
+    private val lock = Any()
+    @Volatile private var cache: Set<String>? = null
+    @Volatile private var cacheValid = false
+
+    private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("qalqon_${key}_allowlist", Context.MODE_PRIVATE)
+    private fun file(c: Context) = File(c.applicationContext.filesDir, "vpn-$key-allowlist.txt")
     fun hasValidSnapshot(c: Context): Boolean {
         active(c)
         return cacheValid && file(c).isFile && prefs(c).getString("sha256", "").orEmpty().isNotEmpty()
     }
     fun lastCheck(c: Context) = prefs(c).getLong("last_check", 0L)
     fun lastError(c: Context) = prefs(c).getString("last_error", "").orEmpty()
+
+    private fun readLimited(input: java.io.InputStream): ByteArray {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) return output.toByteArray()
+            require(output.size() + n <= MAX_BYTES) { "App allowlist too large" }
+            output.write(buffer, 0, n)
+        }
+    }
 
     private fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -56,17 +106,7 @@ object AppAllowlistUpdater {
             cache ?: run {
                 var valid = false
                 val parsed = runCatching {
-                    val bytes = AtomicFile(file(c)).openRead().use { input ->
-                        val output = java.io.ByteArrayOutputStream()
-                        val buffer = ByteArray(8192)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            require(output.size() + n <= MAX_BYTES) { "Cached app allowlist too large" }
-                            output.write(buffer, 0, n)
-                        }
-                        output.toByteArray()
-                    }
+                    val bytes = AtomicFile(file(c)).openRead().use(::readLimited)
                     val checksum = prefs(c).getString("sha256", "").orEmpty()
                     if (checksum.isEmpty() || checksum != sha(bytes)) {
                         emptySet()
@@ -83,21 +123,21 @@ object AppAllowlistUpdater {
         }
     }
 
-    @Synchronized fun checkNow(c: Context, manual: Boolean = false): String {
-        if (!manual && (!Prefs.accepted(c) || Prefs.isPaused(c) || !Prefs.autoUpdates(c))) return ThreatUpdater.DEFERRED
-        if (ThreatUpdater.isAppInCooldown(c)) return ThreatUpdater.DEFERRED
+    fun checkNow(c: Context, manual: Boolean): Status {
+        if (!manual && (!Prefs.accepted(c) || Prefs.isPaused(c) || !Prefs.autoUpdates(c))) return Status.DEFERRED
+        if (System.currentTimeMillis() < ThreatUpdater.nextAllowedAt(c, key)) return Status.DEFERRED
         val hadValidSnapshot = hasValidSnapshot(c)
         val freshFor = if (manual) ThreatUpdater.MANUAL_INTERVAL_MS else ThreatUpdater.PERIODIC_FRESH_MS
-        if (hadValidSnapshot && System.currentTimeMillis() - lastCheck(c) in 0L until freshFor) return "Recently checked"
+        if (hadValidSnapshot && System.currentTimeMillis() - lastCheck(c) in 0L until freshFor) return Status.UNCHANGED
         if (!manual) {
-            if (!ThreatUpdater.hasActiveInternet(c)) return ThreatUpdater.OFFLINE
-            if (!ThreatUpdater.tryReserveAutoAttempt(c, "app")) return ThreatUpdater.DEFERRED
+            if (!ThreatUpdater.hasActiveInternet(c)) return Status.OFFLINE
+            if (!ThreatUpdater.tryReserveAutoAttempt(c, key)) return Status.DEFERRED
         }
         var conn: HttpsURLConnection? = null
         var retryAfterSec = 0L
         return try {
             val current = if (hadValidSnapshot) prefs(c).getString("etag", "").orEmpty() else ""
-            val endpoint = URL(SOURCE)
+            val endpoint = URL(source)
             require(endpoint.protocol == "https") { "HTTPS required" }
             conn = (endpoint.openConnection(Proxy.NO_PROXY) as HttpsURLConnection).apply {
                 connectTimeout = 9000
@@ -112,25 +152,15 @@ object AppAllowlistUpdater {
             val code = conn.responseCode
             if (code == 304 && hadValidSnapshot) {
                 prefs(c).edit().putLong("last_check", System.currentTimeMillis()).remove("last_error").apply()
-                ThreatUpdater.recordFeedResult(c, "app", failed = false, missingRemote = false)
-                return "Not modified (ETag)"
+                ThreatUpdater.recordFeedResult(c, key, failed = false, missingRemote = false)
+                return Status.UNCHANGED
             }
             if (code == 429 || code == 503) {
                 retryAfterSec = ThreatUpdater.retryAfterSeconds(conn.getHeaderField("Retry-After"), System.currentTimeMillis())
             }
             require(code == 200) { "GitHub HTTP $code" }
             require(conn.contentLengthLong <= MAX_BYTES || conn.contentLengthLong == -1L) { "App allowlist too large" }
-            val body = conn.inputStream.use { input ->
-                val output = java.io.ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    require(output.size() + n <= MAX_BYTES) { "App allowlist too large" }
-                    output.write(buffer, 0, n)
-                }
-                output.toByteArray()
-            }
+            val body = conn.inputStream.use(::readLimited)
             val raw = String(body, Charsets.UTF_8)
             val packages = AppAllowlistCodec.parse(raw)
             val nonEmpty = raw.removePrefix("\uFEFF").lineSequence().map { it.substringBefore('#').trim() }.count { it.isNotEmpty() }
@@ -158,34 +188,34 @@ object AppAllowlistUpdater {
                         throw e
                     }
                 }
-                History.append(c, "QALQON VPN app allowlist", "UPDATED",
+                History.append(c, "QALQON VPN $key allowlist", "UPDATED",
                     "Updated ${packages.size} online protected apps")
             } else {
                 prefs(c).edit().putLong("last_check", System.currentTimeMillis())
                     .putString("etag", newEtag).putString("sha256", sha)
                     .putInt("count", packages.size).remove("last_error").commit()
             }
-            DebugLog.info(c, "AppAllowlist",
+            DebugLog.info(c, "AppAllowlist/$key",
                 "${if (changed) "Updated" else "Unchanged"} ${packages.size} online apps; $duplicates duplicate lines ignored")
-            ThreatUpdater.recordFeedResult(c, "app", failed = false, missingRemote = false)
-            if (changed) "Updated ${packages.size} apps" else "Same SHA-256; no rewrite"
+            ThreatUpdater.recordFeedResult(c, key, failed = false, missingRemote = false)
+            if (changed) Status.UPDATED else Status.UNCHANGED
         } catch (e: Exception) {
             if (e is java.io.IOException && !ThreatUpdater.hasActiveInternet(c)) {
                 if (!manual) {
-                    DebugLog.info(c, "AppAllowlist", "No active internet during check; deferring until connection returns")
-                    return ThreatUpdater.OFFLINE
+                    DebugLog.info(c, "AppAllowlist/$key", "No active internet during check; deferring until connection returns")
+                    return Status.OFFLINE
                 }
                 val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
                 prefs(c).edit().putString("last_error", error).apply()
-                DebugLog.error(c, "AppAllowlist", "Manual GitHub check failed while offline; last known-good app list retained", e)
-                return "App allowlist check failed: $error"
+                DebugLog.error(c, "AppAllowlist/$key", "Manual GitHub check failed while offline; last known-good app list retained", e)
+                return Status.FAILED
             }
-            ThreatUpdater.recordFeedResult(c, "app", failed = true,
+            ThreatUpdater.recordFeedResult(c, key, failed = true,
                 missingRemote = e.message in setOf("GitHub HTTP 404", "GitHub HTTP 410"), retryAfterSec = retryAfterSec)
             val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
             prefs(c).edit().putString("last_error", error).apply()
-            DebugLog.error(c, "AppAllowlist", "GitHub check failed; last known-good app list retained", e)
-            "App allowlist check failed: $error"
+            DebugLog.error(c, "AppAllowlist/$key", "GitHub check failed; last known-good app list retained", e)
+            Status.FAILED
         } finally { conn?.disconnect() }
     }
 }

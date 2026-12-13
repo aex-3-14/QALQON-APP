@@ -1,6 +1,7 @@
 package uz.qalqon.app.ui
 
 import android.app.AlertDialog
+import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -23,9 +24,9 @@ import uz.qalqon.app.updates.AllowlistUpdater
 import uz.qalqon.app.updates.AppAllowlistUpdater
 import uz.qalqon.app.updates.ThreatStore
 import uz.qalqon.app.updates.ThreatUpdater
-import uz.qalqon.app.vpn.MessengerPackages
+import uz.qalqon.app.vpn.AppCategory
 import uz.qalqon.app.vpn.PrivateDnsStatus
-import uz.qalqon.app.vpn.ProtectedPackages
+import uz.qalqon.app.vpn.packageKey
 import uz.qalqon.app.vpn.Quad9VpnService
 import java.text.DateFormat
 import java.util.Date
@@ -494,7 +495,7 @@ internal fun MainActivity.updateSettings(c: LinearLayout) {
         val appAllowlistCount = AppAllowlistUpdater.count(this)
         info(block, l("Himoyalangan ilovalar ro‘yxati", "Ҳимояланган иловалар рўйхати",
             "Список защищённых приложений", "Protected apps list"),
-            "${ProtectedPackages.supported(AppAllowlistUpdater.active(this)).size} (" +
+            "${AppAllowlistUpdater.active(this).size} (" +
                 (if (appAllowlistCount > 0) l("$appAllowlistCount onlayn",
                     "$appAllowlistCount онлайн", "$appAllowlistCount онлайн",
                     "$appAllowlistCount online")
@@ -925,6 +926,21 @@ internal fun MainActivity.dns(c: LinearLayout) {
     }
 }
 
+internal data class VpnAppRow(val packageName: String, val label: String, val category: AppCategory)
+
+private fun installedVpnRows(context: Context, messengersOnly: Boolean): List<VpnAppRow> {
+    val pm = context.packageManager
+    @Suppress("DEPRECATION")
+    val installed = pm.getInstalledApplications(0).associateBy { it.packageName }
+    val catalog = AppAllowlistUpdater.active(context)
+    return catalog.installed(installed.keys, context.packageName).mapNotNull { (pkg, category) ->
+        if (messengersOnly && category != AppCategory.MESSENGER) return@mapNotNull null
+        val label = runCatching { installed.getValue(pkg).loadLabel(pm).toString().trim() }
+            .getOrNull()?.takeIf { it.isNotEmpty() } ?: pkg
+        VpnAppRow(pkg, label, category)
+    }.sortedWith(compareBy({ it.label.lowercase() }, { it.packageName }))
+}
+
 internal fun MainActivity.vpnExclusions(c: LinearLayout) {
     backToMore(
         c,
@@ -950,20 +966,7 @@ internal fun MainActivity.vpnExclusions(c: LinearLayout) {
         loading = true
         Thread({
             val loaded = runCatching {
-                val pm = appCtx.packageManager
-                @Suppress("DEPRECATION")
-                val installed = pm.getInstalledApplications(0)
-                val protectedSet = ProtectedPackages.installed(
-                    installed.map { it.packageName },
-                    AppAllowlistUpdater.active(appCtx)
-                )
-                installed.filter { it.packageName in protectedSet && it.packageName != appCtx.packageName }
-                    .map { info ->
-                        val label = runCatching { info.loadLabel(pm).toString().trim() }
-                            .getOrNull()?.takeIf { it.isNotEmpty() } ?: info.packageName
-                        info.packageName to label
-                    }
-                    .sortedBy { it.second.lowercase() }
+                installedVpnRows(appCtx, messengersOnly = false)
             }.getOrDefault(emptyList())
             runOnUiThread {
                 loading = false
@@ -983,7 +986,7 @@ internal fun MainActivity.vpnExclusions(c: LinearLayout) {
     refresh()
 }
 
-private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<Pair<String, String>>) {
+private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<VpnAppRow>) {
     if (items.isEmpty()) {
         card(c) { block ->
             add(block, l("Hozircha mos brauzer yoki messenjer topilmadi.",
@@ -1002,15 +1005,6 @@ private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<Pair<Str
         includedMessengers = Prefs.vpnIncludedMessengers(this)
         quad9ForAllMessengers = Prefs.quad9ForMessengers(this)
     }
-    val isExcluded: (String) -> Boolean = { pkg ->
-        ProtectedPackages.isExcludedByPolicy(
-            pkg,
-            excluded,
-            includedMessengers,
-            quad9ForAllMessengers = quad9ForAllMessengers,
-            canAttributePerUid = canAttributePerUid
-        )
-    }
     val isDark = p.bg == 0xFF0A1024.toInt()
     val protectedColor = if (isDark) 0xFFB4FBE1.toInt() else 0xFF087858.toInt()
     val excludedColor = p.muted
@@ -1018,18 +1012,21 @@ private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<Pair<Str
         add(block, l("CHETLAB O‘TILADIGAN ILOVALAR", "ЧЕТЛАБ ЎТИЛАДИГАН ИЛОВАЛАР",
             "ИСКЛЮЧЁННЫЕ ПРИЛОЖЕНИЯ", "SKIP WEBSITE CHECKS FOR"), 12f, bold = true, muted = true)
         gap(block, 6)
-        items.forEachIndexed { index, (pkg, label) ->
+        items.forEachIndexed { index, (pkg, label, category) ->
+            fun isExcluded() = category.isExcludedByPolicy(
+                pkg, excluded, includedMessengers, quad9ForAllMessengers, canAttributePerUid
+            )
             if (index > 0) block.addView(UiKit.divider(this))
             row(
                 block,
                 "globe",
                 label,
                 {
-                    if (isExcluded(pkg)) {
+                    if (isExcluded()) {
                         l("Tekshiruvdan chiqarilgan", "Текширувдан чиқарилган",
                             "Проверка отключена", "Excluded from website checks")
-                    } else if (pkg in MessengerPackages.supported) {
-                        if (ProtectedPackages.isQuad9EnabledForMessenger(pkg, quad9ForAllMessengers, includedMessengers)) {
+                    } else if (category == AppCategory.MESSENGER) {
+                        if (category.isQuad9EnabledForMessenger(pkg, quad9ForAllMessengers, includedMessengers)) {
                             l("Himoyalangan (Oflayn AI + Quad9)", "Ҳимояланган (Офлайн AI + Quad9)",
                                 "Под защитой (Офлайн AI + Quad9)", "Protected (Offline AI + Quad9)")
                         } else {
@@ -1040,11 +1037,11 @@ private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<Pair<Str
                         l("Himoyalangan", "Ҳимояланган", "Под защитой", "Protected")
                     }
                 },
-                checked = { isExcluded(pkg) },
+                checked = { isExcluded() },
                 packageName = pkg,
                 onSwitch = { exclude ->
                     Prefs.setVpnAppExcluded(this, pkg, exclude)
-                    if (!exclude && !canAttributePerUid && pkg in MessengerPackages.supported && !Prefs.quad9ForMessengers(this)) {
+                    if (!exclude && !canAttributePerUid && category == AppCategory.MESSENGER && !Prefs.quad9ForMessengers(this)) {
                         Prefs.addVpnIncludedMessenger(this, pkg)
                     }
                     excluded = Prefs.vpnExcludedApps(this)
@@ -1052,7 +1049,7 @@ private fun MainActivity.showExclusionRows(c: LinearLayout, items: List<Pair<Str
                     quad9ForAllMessengers = Prefs.quad9ForMessengers(this)
                     reconfigureDnsVpn()
                 },
-                subColor = { if (isExcluded(pkg)) excludedColor else protectedColor }
+                subColor = { if (isExcluded()) excludedColor else protectedColor }
             )
         }
     }
@@ -1155,17 +1152,7 @@ internal fun MainActivity.messengerQuad9(c: LinearLayout) {
         loading = true
         Thread({
             val loaded = runCatching {
-                val pm = appCtx.packageManager
-                @Suppress("DEPRECATION")
-                val installed = pm.getInstalledApplications(0)
-                val installedMessengers = MessengerPackages.installed(installed.map { it.packageName })
-                installed.filter { it.packageName in installedMessengers && it.packageName != appCtx.packageName }
-                    .map { info ->
-                        val label = runCatching { info.loadLabel(pm).toString().trim() }
-                            .getOrNull()?.takeIf { it.isNotEmpty() } ?: info.packageName
-                        info.packageName to label
-                    }
-                    .sortedBy { it.second.lowercase() }
+                installedVpnRows(appCtx, messengersOnly = true)
             }.getOrDefault(emptyList())
             runOnUiThread {
                 loading = false
@@ -1189,7 +1176,7 @@ internal fun MainActivity.messengerQuad9(c: LinearLayout) {
     refresh()
 }
 
-private fun MainActivity.showMessengerQuad9Rows(c: LinearLayout, items: List<Pair<String, String>>) {
+private fun MainActivity.showMessengerQuad9Rows(c: LinearLayout, items: List<VpnAppRow>) {
     if (items.isEmpty()) {
         card(c) { block ->
             add(block, l("Qurilmada qo‘llab-quvvatlanadigan messenjerlar topilmadi.",
@@ -1217,7 +1204,7 @@ private fun MainActivity.showMessengerQuad9Rows(c: LinearLayout, items: List<Pai
         gap(block, 6)
         items.forEachIndexed { index, (pkg, label) ->
             if (index > 0) block.addView(UiKit.divider(this))
-            if (pkg in excluded) {
+            if (packageKey(pkg) in excluded) {
                 row(
                     block,
                     "globe",
@@ -1231,7 +1218,7 @@ private fun MainActivity.showMessengerQuad9Rows(c: LinearLayout, items: List<Pai
                 )
             } else {
                 val quad9On: () -> Boolean = {
-                    quad9ForAll || pkg in includedMessengers
+                    quad9ForAll || packageKey(pkg) in includedMessengers
                 }
                 row(
                     block,
@@ -1252,10 +1239,9 @@ private fun MainActivity.showMessengerQuad9Rows(c: LinearLayout, items: List<Pai
                         if (enabled) {
                             Prefs.addVpnIncludedMessenger(this, pkg)
                         } else if (Prefs.quad9ForMessengers(this)) {
-                            val remaining = items.map { it.first }
-                                .filter { it != pkg && it !in excluded }
-                            Prefs.setQuad9ForMessengers(this, false)
-                            Prefs.setVpnIncludedMessengers(this, remaining)
+                            // Keep saved choices for temporarily uninstalled or excluded apps.
+                            val remaining = items.map { packageKey(it.packageName) } - excluded
+                            Prefs.setIndividualQuad9Choices(this, (includedMessengers + remaining) - packageKey(pkg))
                         } else {
                             Prefs.removeVpnIncludedMessenger(this, pkg)
                         }

@@ -135,9 +135,9 @@ class MainActivity : ComponentActivity() {
     internal var preConsentSubpage: String? = null
     internal var dnsOrigin = "advanced_details"
     internal var messengerQuad9Origin = "dns"
-    internal var exclusionApps: List<Pair<String, String>>? = null
+    internal var exclusionApps: List<VpnAppRow>? = null
     internal var refreshExclusions: (() -> Unit)? = null
-    internal var messengerQuad9Apps: List<Pair<String, String>>? = null
+    internal var messengerQuad9Apps: List<VpnAppRow>? = null
     internal var refreshMessengerQuad9: (() -> Unit)? = null
     @Volatile internal var protectionUpdateRunning = false
     internal var storedLimit = 60
@@ -164,11 +164,22 @@ class MainActivity : ComponentActivity() {
     }
 
     internal val handler = Handler(Looper.getMainLooper())
+    private var vpnPackagesReceiver: BroadcastReceiver? = null
+
+    private fun invalidateVpnApps() {
+        exclusionApps = null
+        messengerQuad9Apps = null
+        if (page == "vpn_exclusions" || page == "messenger_quad9") render()
+    }
+
     private val vpnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             if (!Prefs.accepted(this@MainActivity) || isFinishing) return
             if (uninstallUiPending) return
-            if (intent?.action == ProtectionStatus.ACTION_GUARD_CHANGED) {
+            if (intent?.action == AppAllowlistUpdater.ACTION_CHANGED) {
+                invalidateVpnApps()
+                if (page == "update_settings") render()
+            } else if (intent?.action == ProtectionStatus.ACTION_GUARD_CHANGED) {
                 cachedAccessAt = -1L
                 refreshUiCache()
                 refreshProtection()
@@ -334,12 +345,16 @@ class MainActivity : ComponentActivity() {
         getSharedPreferences("qalqon_dns_history", MODE_PRIVATE).edit().clear().apply()
         getSharedPreferences("qalqon_preferences", MODE_PRIVATE).edit().remove("dns_logging").apply()
         val filter = IntentFilter(Quad9VpnService.ACTION_STATE_CHANGED).apply {
+            addAction(AppAllowlistUpdater.ACTION_CHANGED)
             addAction(ProtectionStatus.ACTION_UPDATED)
             addAction(ProtectionStatus.ACTION_GUARD_CHANGED)
         }
         // Non-exported: the VPN status broadcast is only intended for QALQON.
         // ContextCompat applies the proper implementation on every supported Android version.
         ContextCompat.registerReceiver(this, vpnReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        vpnPackagesReceiver = PackageMonitor.registerDynamic(this, observeOnly = true) {
+            if (Prefs.accepted(this) && !isFinishing) invalidateVpnApps()
+        }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!Prefs.accepted(this@MainActivity)) {
@@ -528,6 +543,7 @@ class MainActivity : ComponentActivity() {
         debugBridge.onActivityDestroyed()
         storedSearchRunnable?.let { handler.removeCallbacks(it) }
         storedSearchRunnable = null
+        PackageMonitor.unregisterDynamic(this, vpnPackagesReceiver)
         runCatching { unregisterReceiver(vpnReceiver) }
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()

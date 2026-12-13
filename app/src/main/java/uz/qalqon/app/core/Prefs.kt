@@ -2,7 +2,7 @@ package uz.qalqon.app.core
 
 import android.content.Context
 import android.content.SharedPreferences
-import uz.qalqon.app.vpn.MessengerPackages
+import uz.qalqon.app.vpn.packageKey
 
 object Prefs {
     private const val FILE = "qalqon_preferences"
@@ -46,7 +46,7 @@ object Prefs {
     private fun readPackageSet(prefs: SharedPreferences, key: String): Set<String> {
         val raw = prefs.getString(key, "").orEmpty()
         if (raw.isEmpty()) return emptySet()
-        return raw.split(',').map { it.trim() }.filter { PACKAGE_NAME_REGEX.matches(it) }.toSet()
+        return raw.split(',').map(::packageKey).filter { PACKAGE_NAME_REGEX.matches(it) }.toSet()
     }
 
     internal fun readQuad9ForMessengers(prefs: SharedPreferences): Boolean =
@@ -55,9 +55,8 @@ object Prefs {
     fun quad9ForMessengers(c: Context): Boolean = readQuad9ForMessengers(p(c))
 
     fun setQuad9ForMessengers(c: Context, enabled: Boolean) {
-        val edit = p(c).edit().putBoolean("vpn_quad9_messengers", enabled)
-        if (!enabled) edit.putString("vpn_included_messengers", "")
-        edit.apply()
+        // The global override must not erase individual choices.
+        p(c).edit().putBoolean("vpn_quad9_messengers", enabled).apply()
     }
 
     internal fun readVpnExcludedApps(prefs: SharedPreferences): Set<String> =
@@ -69,20 +68,20 @@ object Prefs {
     fun vpnExcludedApps(c: Context): Set<String> = readVpnExcludedApps(p(c))
 
     fun addVpnExcluded(c: Context, packageName: String) {
-        if (!PACKAGE_NAME_REGEX.matches(packageName)) return
-        val next = (vpnExcludedApps(c) + packageName).take(100).joinToString(",")
+        if (!PACKAGE_NAME_REGEX.matches(packageKey(packageName))) return
+        val next = (vpnExcludedApps(c) + packageKey(packageName)).joinToString(",")
         p(c).edit().putString("vpn_exclusions", next).apply()
     }
 
     fun removeVpnExcluded(c: Context, packageName: String) =
-        p(c).edit().putString("vpn_exclusions", (vpnExcludedApps(c) - packageName).joinToString(",")).apply()
+        p(c).edit().putString("vpn_exclusions", (vpnExcludedApps(c) - packageKey(packageName)).joinToString(",")).apply()
 
     fun vpnIncludedMessengers(c: Context): Set<String> = readVpnIncludedMessengers(p(c))
 
     fun addVpnIncludedMessenger(c: Context, packageName: String) {
-        if (!PACKAGE_NAME_REGEX.matches(packageName)) return
-        val nextIncluded = (vpnIncludedMessengers(c) + packageName).take(100).joinToString(",")
-        val nextExcluded = (vpnExcludedApps(c) - packageName).joinToString(",")
+        if (!PACKAGE_NAME_REGEX.matches(packageKey(packageName))) return
+        val nextIncluded = (vpnIncludedMessengers(c) + packageKey(packageName)).joinToString(",")
+        val nextExcluded = (vpnExcludedApps(c) - packageKey(packageName)).joinToString(",")
         p(c).edit()
             .putString("vpn_included_messengers", nextIncluded)
             .putString("vpn_exclusions", nextExcluded)
@@ -91,21 +90,23 @@ object Prefs {
 
     fun removeVpnIncludedMessenger(c: Context, packageName: String) =
         p(c).edit()
-            .putString("vpn_included_messengers", (vpnIncludedMessengers(c) - packageName).joinToString(","))
+            .putString("vpn_included_messengers", (vpnIncludedMessengers(c) - packageKey(packageName)).joinToString(","))
             .apply()
 
-    fun setVpnIncludedMessengers(c: Context, packages: Collection<String>) {
+    fun setIndividualQuad9Choices(c: Context, packages: Collection<String>) {
         val cleaned = packages.asSequence()
-            .map { it.trim() }
-            .filter { PACKAGE_NAME_REGEX.matches(it) && it in MessengerPackages.supported }
+            .map(::packageKey)
+            .filter { PACKAGE_NAME_REGEX.matches(it) }
             .distinct()
-            .take(100)
             .joinToString(",")
-        p(c).edit().putString("vpn_included_messengers", cleaned).apply()
+        p(c).edit()
+            .putBoolean("vpn_quad9_messengers", false)
+            .putString("vpn_included_messengers", cleaned)
+            .apply()
     }
 
     fun setVpnAppExcluded(c: Context, packageName: String, exclude: Boolean) {
-        if (!PACKAGE_NAME_REGEX.matches(packageName)) return
+        if (!PACKAGE_NAME_REGEX.matches(packageKey(packageName))) return
         if (exclude) addVpnExcluded(c, packageName)
         else removeVpnExcluded(c, packageName)
     }

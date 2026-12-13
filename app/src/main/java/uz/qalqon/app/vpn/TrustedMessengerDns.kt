@@ -84,15 +84,17 @@ internal object TrustedMessengerDns {
         return hosts.any { name == it || name.endsWith(".$it") }
     }
 
-    /** Includes a UID only when all packages sharing it are verified, non-excluded messengers. */
+    /** Route only UIDs wholly owned by selected messengers. Service exceptions below
+     * still require every package to be in the separate, built-in trust table. */
     fun buildVerifiedUidMap(
         installedUidToPackages: Map<Int, Set<String>>,
-        excludedPackages: Set<String> = emptySet()
+        excludedPackages: Set<String> = emptySet(),
+        catalog: ProtectedPackages = ProtectedPackages()
     ): Map<Int, Set<String>> {
         val result = LinkedHashMap<Int, Set<String>>()
         for ((uid, pkgs) in installedUidToPackages) {
             if (uid <= 0 || pkgs.isEmpty()) continue
-            if (pkgs.all { it in hostsByPackage && it !in excludedPackages }) {
+            if (pkgs.all { catalog.category(it) == AppCategory.MESSENGER && packageKey(it) !in excludedPackages }) {
                 result[uid] = pkgs.toSet()
             }
         }
@@ -105,12 +107,12 @@ internal object TrustedMessengerDns {
         messengerPackagesByUid: Map<Int, Set<String>>
     ): Set<String> {
         if (uid == null || uid <= 0) return emptySet()
-        return messengerPackagesByUid[uid]?.filterTo(LinkedHashSet()) { it in hostsByPackage }.orEmpty()
+        return messengerPackagesByUid[uid].orEmpty()
     }
 
     /** Fail-closed per-caller check: unknown/empty caller packages never receive messenger exceptions. */
     fun allowedForPackages(callingPackages: Set<String>, domain: String): Boolean {
-        if (callingPackages.isEmpty()) return false
+        if (callingPackages.isEmpty() || callingPackages.any { it !in hostsByPackage }) return false
         return callingPackages.any { pkg ->
             val hosts = hostsByPackage[pkg] ?: return@any false
             matchesAnyHost(domain, hosts)
