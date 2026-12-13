@@ -371,6 +371,26 @@ internal fun MainActivity.localizedReason(reason: String, systemSafe: Boolean = 
         "Илова расмий дўкондан ўрнатилмаган ва махсус имкониятлар (Accessibility) ҳамда хавфли рухсатлардан фойдаланади. Уни ўчириш тавсия этилади.",
         "Приложение установлено вне официального магазина и сочетает службу Accessibility с опасными возможностями. Рекомендуется удалить.",
         "Installed outside an official store and combines Accessibility control with high-risk capabilities. Removal is recommended.")
+    reason.startsWith("High-risk: APK uses fake ZIP encryption") -> l(
+        "Bu APK fayl tekshiruvdan qochish uchun soxta shifrlash belgisidan va aldamchi ikki qavat kengaytmadan foydalanadi. Uni o‘rnatmang.",
+        "Бу APK файл текширувдан қочиш учун сохта шифрлаш белгисидан ва алдамчи икки қават кенгайтмадан фойдаланади. Уни ўрнатманг.",
+        "Этот APK-файл использует поддельный флаг шифрования и обманчивое двойное расширение, чтобы обойти проверку. Не устанавливайте его.",
+        "This APK uses a fake ZIP encryption flag combined with a deceptive double file extension to evade inspection. Do not install it.")
+    reason.startsWith("Anti-analysis:") -> l(
+        "APK faylda tahlildan qochish uchun shifrlash belgisi (0x0001) qo‘yilgan. O‘rnatishdan oldin ehtiyot bo‘ling.",
+        "APK файлда таҳлилдан қочиш учун шифрлаш белгиси (0x0001) қўйилган. Ўрнатишдан олдин эҳтиёт бўлинг.",
+        "В APK установлен флаг шифрования (0x0001), что часто используется для обхода анализа. Будьте осторожны перед установкой.",
+        "This APK sets the ZIP encryption flag (0x0001) to evade static analysis. Review carefully before installing.")
+    reason.startsWith("Deceptive double file extension") -> l(
+        "Fayl nomi oddiy hujjat yoki rasm ko‘rinishida niqoblangan (ikki qavat kengaytma).",
+        "Файл номи оддий ҳужжат ёки расм кўринишида ниқобланган (икки қават кенгайтма).",
+        "Имя файла маскируется под обычный документ или изображение (двойное расширение).",
+        "The filename uses a deceptive double extension to disguise an APK as a media or document file.")
+    reason.startsWith("Combined fake encryption") -> l(
+        "Soxta shifrlash va aldamchi fayl kengaytmasi birgalikda ishlatilgan.",
+        "Сохта шифрлаш ва алдамчи файл кенгайтмаси биргаликда ишлатилган.",
+        "Обнаружено сочетание поддельного шифрования и обманчивого расширения файла.",
+        "Combined fake ZIP encryption and deceptive double extension evasion pattern detected.")
     reason.startsWith("High-risk:") -> if (apkFile) l(
         "Bu APK fayl rasmiy do‘kon orqali yuklanmagan va SMS hamda maxsus imkoniyat ruxsatlarini so‘raydi. Uni o‘rnatmaslik va o‘chirish tavsiya etiladi.",
         "Бу APK файл расмий дўкон орқали юкланмаган ва SMS ҳамда махсус имконият рухсатларини сўрайди. Уни ўрнатмаслик ва ўчириш тавсия этилади.",

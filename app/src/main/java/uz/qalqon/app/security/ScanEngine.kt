@@ -12,6 +12,7 @@ import uz.qalqon.app.updates.ThreatStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import java.util.zip.ZipFile
@@ -33,6 +34,7 @@ data class ScanResult(val label: String, val sha256: String?, val verdict: Verdi
                 it.startsWith("Invoked loader") || it.startsWith("Invoked SMS-sending") ||
                 it.startsWith("Inherited ") || it.startsWith("Dynamic DEX") ||
                 it.startsWith("Reflective ") || it.startsWith("Indirect ") ||
+                it.startsWith("Anti-analysis:") || it.startsWith("Deceptive double") ||
                 it.startsWith("Unreadable")
         }?.let { return it }
         reasons.firstOrNull {
@@ -80,21 +82,17 @@ object ScanEngine {
             return SplitArchiveScanner.notScannedResult(displayName, "file exceeds the maximum safe scan size")
         }
         val lowRam = c.getSystemService(ActivityManager::class.java)?.isLowRamDevice == true
+        val maxStreamBytes = if (allowLarge) SplitArchiveScanner.HARD_MAX_ARCHIVE_BYTES else SplitArchiveScanner.DEFAULT_MAX_ARCHIVE_BYTES
+        val mime = runCatching { c.contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull()
+        val normalizedName = HeuristicPolicy.normalizeFileName(displayName).lowercase(Locale.ROOT)
+        val isExplicitZip = normalizedName.endsWith(".zip") ||
+            (kind != SplitArchiveScanner.ArchiveKind.APK && mime == "application/zip")
         return try {
             val input = c.contentResolver.openInputStream(uri)
                 ?: return SplitArchiveScanner.notScannedResult(displayName, "file could not be opened")
-            input.use { stream ->
-                if (kind == SplitArchiveScanner.ArchiveKind.SPLIT_ARCHIVE) {
+            if (kind == SplitArchiveScanner.ArchiveKind.SPLIT_ARCHIVE) {
+                return input.use { stream ->
                     SplitArchiveScanner.scanSplitArchiveStream(
-                        input = stream,
-                        label = displayName,
-                        allowLargeFiles = allowLarge,
-                        lowRam = lowRam,
-                        detectImpostorStore = true,
-                        matchHash = { sha -> ThreatStore.match(c, sha) }
-                    )
-                } else {
-                    SplitArchiveScanner.scanApkStream(
                         input = stream,
                         label = displayName,
                         allowLargeFiles = allowLarge,
@@ -104,8 +102,75 @@ object ScanEngine {
                     )
                 }
             }
+            val streamOutcome = input.use { stream ->
+                SplitArchiveScanner.scanApkStreamWithStatus(
+                    input = stream,
+                    label = displayName,
+                    allowLargeFiles = allowLarge,
+                    lowRam = lowRam,
+                    detectImpostorStore = true,
+                    matchHash = { sha -> ThreatStore.match(c, sha) }
+                )
+            }
+            if (isExplicitZip) {
+                return if (streamOutcome.hitEncryption) {
+                    SplitArchiveScanner.notScannedResult(displayName, "archive is encrypted or password-protected")
+                } else {
+                    streamOutcome.result
+                }
+            }
+            if (streamOutcome.hitEncryption && streamOutcome.result.verdict != Verdict.MALICIOUS) {
+                val cachedApk = copyUriToTempApkBounded(c, uri, maxStreamBytes)
+                if (cachedApk != null) {
+                    return try {
+                        scanDownloadedFile(
+                            c = c,
+                            file = cachedApk,
+                            label = displayName,
+                            allowLargeFiles = allowLarge
+                        )
+                    } finally {
+                        runCatching { cachedApk.delete() }
+                    }
+                }
+            }
+            streamOutcome.result
         } catch (_: Exception) {
             SplitArchiveScanner.notScannedResult(displayName, "file could not be read")
+        }
+    }
+
+    private fun copyUriToTempApkBounded(c: Context, uri: Uri, maxBytes: Long): File? {
+        val tempFile = runCatching { File.createTempFile("qalqon_uri_", ".apk", c.cacheDir) }.getOrNull()
+            ?: return null
+        return try {
+            val stream = c.contentResolver.openInputStream(uri) ?: run {
+                tempFile.delete()
+                return null
+            }
+            stream.use { input ->
+                tempFile.outputStream().use { out ->
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            tempFile.delete()
+                            return null
+                        }
+                        out.write(buffer, 0, n)
+                    }
+                }
+            }
+            if (tempFile.length() > 0L) tempFile else {
+                tempFile.delete()
+                null
+            }
+        } catch (_: Exception) {
+            runCatching { tempFile.delete() }
+            null
         }
     }
 
@@ -363,6 +428,7 @@ object ScanEngine {
         matchHash: (String) -> ThreatStore.MatchSource = { ThreatStore.MatchSource.NONE },
         manifestProvider: (File) -> ApkManifestInfo? = { null },
         fallbackManifestProvider: () -> ApkManifestInfo? = { null },
+        encryptedManifestProvider: (File) -> ApkManifestInfo? = { null },
         unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult = { pkgName, sha, cov ->
             unverifiedStoreFallbackForManifest(pkgName, sha, cov, fallbackManifestProvider())
         }
@@ -433,13 +499,57 @@ object ScanEngine {
             return PackageApkScanDetail(res, inspected = true, skippedFiles = skippedFiles, apkHashes = hashes)
         }
 
-        val manifest = manifestProvider(baseFile) ?: if (unverifiedStoreApp) fallbackManifestProvider() else null
-        val effectiveUnverifiedStore = unverifiedStoreApp ||
+        val deceptiveDoubleExtension = HeuristicPolicy.hasDeceptiveDoubleExtension(label) ||
+            HeuristicPolicy.hasDeceptiveDoubleExtension(baseFile.name)
+        val maxBaseArchiveUncompressed = maxArchiveUncompressedBytes(maxApkBytes)
+        val basePrecheck = SplitArchiveScanner.inspectZipCentralDirectory(
+            file = baseFile,
+            maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
+            maxTotalUncompressed = maxBaseArchiveUncompressed
+        )
+        var encryptionFlagDetected = basePrecheck.encrypted ||
+            (RawApkZipReader.openOrNull(baseFile)?.use { it.hasAnyEncryptionIndicator() } == true)
+        var manifest: ApkManifestInfo? = try {
+            manifestProvider(baseFile)
+        } catch (t: Throwable) {
+            if (HeuristicPolicy.isEncryptionZipException(t)) encryptionFlagDetected = true
+            null
+        }
+        fun resolveEncryptedManifestIfNeeded() {
+            if (manifest == null && encryptionFlagDetected) {
+                manifest = runCatching { encryptedManifestProvider(baseFile) }.getOrNull()
+            }
+            if (manifest == null && unverifiedStoreApp) {
+                manifest = fallbackManifestProvider()
+            }
+            if (encryptionFlagDetected && !basePrecheck.zipBomb &&
+                (manifest == null || manifest?.hasAccessibilityService == false)
+            ) {
+                val parsedFromRaw = RawApkZipReader.openOrNull(baseFile)?.use { raw ->
+                    readManifestViaRawReader(raw, baseFile.length())
+                }
+                if (parsedFromRaw != null) {
+                    val current = manifest
+                    manifest = if (current == null) {
+                        parsedFromRaw
+                    } else if (!current.hasAccessibilityService && parsedFromRaw.hasAccessibilityService) {
+                        current.copy(hasAccessibilityService = true)
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
+        if (manifest == null || encryptionFlagDetected) {
+            resolveEncryptedManifestIfNeeded()
+        }
+        var effectiveUnverifiedStore = unverifiedStoreApp ||
             (detectImpostorStore && OfficialAppStores.isOfficial(manifest?.packageName))
         val preliminaryPermissions = manifest?.requestedPermissions ?: emptySet()
         val preliminaryAccessibility = manifest?.hasAccessibilityService == true
         val analyzeCode = inspectCodePatterns && (forceDexInspection || effectiveUnverifiedStore ||
-            HeuristicPolicy.needsAdaptiveDex(isSideload, preliminaryAccessibility, preliminaryPermissions) || manifest == null)
+            HeuristicPolicy.needsAdaptiveDex(isSideload, preliminaryAccessibility, preliminaryPermissions) ||
+            manifest == null || encryptionFlagDetected)
         val reasons = mutableListOf<String>()
         var codeComplete = analyzeCode
         var hasDex = false
@@ -453,6 +563,134 @@ object ScanEngine {
         val aggregateBudget = if (lowRam) 30L * 1024 * 1024 else MAX_TOTAL_DEX
         val analysisDeadline = System.nanoTime() + if (lowRam) 1_800_000_000L else 3_500_000_000L
         val dexReports = ArrayList<DexLite.Report>()
+
+        fun processAnalyzedDex(entryName: String, dex: ByteArray) {
+            totalInflated += dex.size
+            val report = DexLite.analyze(dex)
+            when (report.status) {
+                DexLite.Status.COMPLETE -> {
+                    dexReports.add(report)
+                    inspectedDex++
+                }
+                DexLite.Status.LIMITED -> {
+                    dexReports.add(report)
+                    inspectedDex++
+                    limitedDex++
+                    codeComplete = false
+                    reasons += "DEX $entryName: ${report.note.ifBlank { "analysis limit reached" }}"
+                }
+                DexLite.Status.FAILED -> {
+                    failedDex++
+                    codeComplete = false
+                    reasons += "DEX $entryName: ${report.note.ifBlank { "DEX analysis failed" }}"
+                }
+            }
+        }
+
+        fun scanFileWithRawReader(
+            targetFile: File,
+            isSplitFile: Boolean,
+            alreadyEnumeratedDexCount: Int = 0
+        ): Boolean {
+            val fileLen = targetFile.length()
+            val maxArchiveUncompressed = maxArchiveUncompressedBytes(maxApkBytes)
+            RawApkZipReader(targetFile).use { raw ->
+                var hasManifestEntry = manifest != null
+                var declaredArchiveUncompressed = 0L
+                val dexEntries = ArrayList<RawApkZipReader.RawZipEntry>()
+                for (entry in raw.entries) {
+                    if (entry.name.endsWith("/")) continue
+                    if (entry.uncompressedSize > 0L) {
+                        val entryComp = if (entry.cdMethod != RawApkZipReader.METHOD_STORED && entry.compressedSize == 0L) 0L
+                        else SplitArchiveScanner.effectiveCompressedBytes(entry.compressedSize, fileLen)
+                        if (SplitArchiveScanner.exceedsCompressionRatio(entry.uncompressedSize, entryComp)) {
+                            codeComplete = false
+                            reasons += "Archive exceeds safe zip-bomb limits"
+                            return true
+                        }
+                        declaredArchiveUncompressed =
+                            if (declaredArchiveUncompressed > Long.MAX_VALUE - entry.uncompressedSize) Long.MAX_VALUE
+                            else declaredArchiveUncompressed + entry.uncompressedSize
+                        if (declaredArchiveUncompressed > maxArchiveUncompressed ||
+                            SplitArchiveScanner.exceedsCompressionRatio(declaredArchiveUncompressed, fileLen)
+                        ) {
+                            codeComplete = false
+                            reasons += "Archive exceeds safe zip-bomb limits"
+                            return true
+                        }
+                    }
+                    if (entry.name == "AndroidManifest.xml") hasManifestEntry = true
+                    if (RawApkZipReader.DEX_ENTRY_REGEX.matches(entry.name)) {
+                        dexEntries.add(entry)
+                    }
+                }
+                if (alreadyEnumeratedDexCount == 0 && dexEntries.isNotEmpty()) {
+                    hasDex = true
+                    dexCount += dexEntries.size
+                }
+                if (!isSplitFile && !hasManifestEntry && manifest == null && !encryptionFlagDetected) {
+                    return false
+                }
+                if (analyzeCode && dexEntries.isNotEmpty()) {
+                    for ((dexIdx, entry) in dexEntries.withIndex()) {
+                        if (dexIdx < alreadyEnumeratedDexCount) continue
+                        if (cancel()) {
+                            codeComplete = false
+                            break
+                        }
+                        if (System.nanoTime() > analysisDeadline) {
+                            codeComplete = false
+                            limitedDex++
+                            reasons += "APK DEX time budget reached; remaining DEX metadata only"
+                            break
+                        }
+                        if (entry.uncompressedSize in 1L until 112L) {
+                            codeComplete = false
+                            failedDex++
+                            reasons += "DEX ${entry.name}: invalid or truncated DEX header"
+                            continue
+                        }
+                        val effectiveComp = if (entry.cdMethod != RawApkZipReader.METHOD_STORED && entry.compressedSize == 0L) 0L
+                        else SplitArchiveScanner.effectiveCompressedBytes(entry.compressedSize, fileLen)
+                        if (entry.uncompressedSize > 0L && SplitArchiveScanner.exceedsCompressionRatio(entry.uncompressedSize, effectiveComp)) {
+                            codeComplete = false
+                            limitedDex++
+                            reasons += "DEX ${entry.name} metadata enumerated; size/budget prevents code analysis"
+                            continue
+                        }
+                        val remainingAggregate = (aggregateBudget - totalInflated).coerceAtLeast(0L)
+                        val allowedDex = minOf(dexBudget, remainingAggregate)
+                        if (entry.uncompressedSize > allowedDex || allowedDex < 112L) {
+                            codeComplete = false
+                            limitedDex++
+                            reasons += "DEX ${entry.name} metadata enumerated; size/budget prevents code analysis"
+                            continue
+                        }
+                        try {
+                            val dex = raw.readEntryBytes(entry, maxBytes = allowedDex)
+                            if (SplitArchiveScanner.exceedsCompressionRatio(dex.size.toLong(), effectiveComp)) {
+                                codeComplete = false
+                                limitedDex++
+                                reasons += "DEX ${entry.name} metadata enumerated; size/budget prevents code analysis"
+                                continue
+                            }
+                            if (!RawApkZipReader.isDexPayload(dex) || dex.size < 112) {
+                                codeComplete = false
+                                failedDex++
+                                reasons += "DEX ${entry.name}: invalid or encrypted DEX payload"
+                                continue
+                            }
+                            processAnalyzedDex(entry.name, dex)
+                        } catch (error: Exception) {
+                            codeComplete = false
+                            failedDex++
+                            reasons += "DEX ${entry.name}: ${error.javaClass.simpleName} (not analyzed)"
+                        }
+                    }
+                }
+            }
+            return true
+        }
 
         for ((index, file) in apkFiles.withIndex()) {
             val isSplit = index > 0
@@ -468,17 +706,24 @@ object ScanEngine {
                 continue
             }
             val fileLen = file.length()
-            val maxArchiveUncompressed = maxOf(
-                SplitArchiveScanner.DEFAULT_MAX_TOTAL_INFLATED,
-                minOf(SplitArchiveScanner.LARGE_MAX_TOTAL_INFLATED, maxApkBytes * 6L)
-            )
-            val precheck = SplitArchiveScanner.inspectZipCentralDirectory(
+            val maxArchiveUncompressed = maxArchiveUncompressedBytes(maxApkBytes)
+            val precheck = if (index == 0) basePrecheck else SplitArchiveScanner.inspectZipCentralDirectory(
                 file = file,
                 maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
                 maxTotalUncompressed = maxArchiveUncompressed
             )
+            val fileRawEncrypted = RawApkZipReader.openOrNull(file)?.use { it.hasAnyEncryptionIndicator() } == true
+            val fileEncrypted = precheck.encrypted || fileRawEncrypted
+            if (fileEncrypted) {
+                encryptionFlagDetected = true
+                if (!isSplit && manifest == null) {
+                    resolveEncryptedManifestIfNeeded()
+                    effectiveUnverifiedStore = unverifiedStoreApp ||
+                        (detectImpostorStore && OfficialAppStores.isOfficial(manifest?.packageName))
+                }
+            }
             if (precheck.zipBomb) {
-                if (!isSplit && corruptAsNotScanned) {
+                if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
                     return PackageApkScanDetail(
                         SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
                         inspected = true,
@@ -490,6 +735,22 @@ object ScanEngine {
                 reasons += "Archive exceeds safe zip-bomb limits"
                 continue
             }
+            if (fileEncrypted) {
+                try {
+                    scanFileWithRawReader(file, isSplit)
+                } catch (e: Exception) {
+                    codeComplete = false
+                    if (!isSplit) {
+                        reasons += "Unreadable encrypted APK structure: ${e.javaClass.simpleName}"
+                    } else {
+                        unreadableSplitCount++
+                        reasons += "Split ${file.name}: unreadable (${e.javaClass.simpleName})"
+                    }
+                }
+                continue
+            }
+            var handledDexCount = 0
+            var fallbackToRawOnEncryption = false
             try {
                 var fileArchiveZipBomb = false
                 ZipFile(file).use { zip ->
@@ -525,7 +786,7 @@ object ScanEngine {
                             }
                         }
                         if (e.name == "AndroidManifest.xml") hasManifest = true
-                        if (e.name.matches(Regex("classes(\\d+)?\\.dex"))) {
+                        if (RawApkZipReader.DEX_ENTRY_REGEX.matches(e.name)) {
                             hasDex = true
                             dexCount++
                             dexEntries.add(e)
@@ -549,7 +810,7 @@ object ScanEngine {
                             }
                         }
                     }
-                    if (!isSplit && !hasManifest) {
+                    if (!isSplit && !hasManifest && manifest == null && !encryptionFlagDetected) {
                         val res = when {
                             effectiveUnverifiedStore ->
                                 unverifiedStoreFallback(manifest?.packageName ?: label, primarySha, ScanCoverage.PARTIAL)
@@ -561,7 +822,7 @@ object ScanEngine {
                         return PackageApkScanDetail(res, inspected = true, skippedFiles = skippedFiles, apkHashes = hashes)
                     }
                     if (analyzeCode && dexEntries.isNotEmpty()) {
-                        for (e in dexEntries) {
+                        for ((dexIdx, e) in dexEntries.withIndex()) {
                             if (cancel()) {
                                 codeComplete = false
                                 break
@@ -576,12 +837,13 @@ object ScanEngine {
                                 codeComplete = false
                                 failedDex++
                                 reasons += "DEX ${e.name}: invalid or truncated DEX header"
+                                handledDexCount = dexIdx + 1
                                 continue
                             }
                             val effectiveComp = if (e.method != ZipEntry.STORED && e.compressedSize == 0L) 0L
                             else SplitArchiveScanner.effectiveCompressedBytes(e.compressedSize, fileLen)
                             if (SplitArchiveScanner.exceedsCompressionRatio(e.size, effectiveComp)) {
-                                if (corruptAsNotScanned) {
+                                if (corruptAsNotScanned && !encryptionFlagDetected) {
                                     return PackageApkScanDetail(
                                         SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
                                         inspected = true,
@@ -592,12 +854,14 @@ object ScanEngine {
                                 codeComplete = false
                                 limitedDex++
                                 reasons += "DEX ${e.name} metadata enumerated; size/budget prevents code analysis"
+                                handledDexCount = dexIdx + 1
                                 continue
                             }
                             if (e.size > dexBudget || (e.size > 0L && e.size > aggregateBudget - totalInflated)) {
                                 codeComplete = false
                                 limitedDex++
                                 reasons += "DEX ${e.name} metadata enumerated; size/budget prevents code analysis"
+                                handledDexCount = dexIdx + 1
                                 continue
                             }
                             try {
@@ -622,7 +886,7 @@ object ScanEngine {
                                         output.write(buffer, 0, n)
                                     }
                                 }
-                                if (ratioExceeded && corruptAsNotScanned) {
+                                if (ratioExceeded && corruptAsNotScanned && !encryptionFlagDetected) {
                                     return PackageApkScanDetail(
                                         SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
                                         inspected = true,
@@ -634,39 +898,38 @@ object ScanEngine {
                                     codeComplete = false
                                     limitedDex++
                                     reasons += "DEX ${e.name} metadata enumerated; size/budget prevents code analysis"
+                                    handledDexCount = dexIdx + 1
                                     continue
                                 }
                                 val dex = output.toByteArray()
-                                totalInflated += dex.size
-                                val report = DexLite.analyze(dex)
-                                when (report.status) {
-                                    DexLite.Status.COMPLETE -> {
-                                        dexReports.add(report)
-                                        inspectedDex++
-                                    }
-                                    DexLite.Status.LIMITED -> {
-                                        dexReports.add(report)
-                                        inspectedDex++
-                                        limitedDex++
-                                        codeComplete = false
-                                        reasons += "DEX ${e.name}: ${report.note.ifBlank { "analysis limit reached" }}"
-                                    }
-                                    DexLite.Status.FAILED -> {
-                                        failedDex++
-                                        codeComplete = false
-                                        reasons += "DEX ${e.name}: ${report.note.ifBlank { "DEX analysis failed" }}"
-                                    }
-                                }
+                                processAnalyzedDex(e.name, dex)
+                                handledDexCount = dexIdx + 1
                             } catch (error: Exception) {
+                                if (HeuristicPolicy.isEncryptionZipException(error)) {
+                                    encryptionFlagDetected = true
+                                    fallbackToRawOnEncryption = true
+                                    break
+                                }
                                 codeComplete = false
                                 failedDex++
                                 reasons += "DEX ${e.name}: ${error.javaClass.simpleName} (not analyzed)"
+                                handledDexCount = dexIdx + 1
                             }
                         }
                     }
                 }
+                if (fallbackToRawOnEncryption) {
+                    if (!isSplit && manifest == null) {
+                        resolveEncryptedManifestIfNeeded()
+                        effectiveUnverifiedStore = unverifiedStoreApp ||
+                            (detectImpostorStore && OfficialAppStores.isOfficial(manifest?.packageName))
+                    }
+                    runCatching { scanFileWithRawReader(file, isSplit, alreadyEnumeratedDexCount = handledDexCount) }
+                        .onFailure { codeComplete = false }
+                    continue
+                }
                 if (fileArchiveZipBomb) {
-                    if (!isSplit && corruptAsNotScanned) {
+                    if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
                         return PackageApkScanDetail(
                             SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
                             inspected = true,
@@ -679,12 +942,29 @@ object ScanEngine {
                     continue
                 }
             } catch (e: ZipException) {
+                if (HeuristicPolicy.isEncryptionZipException(e) || fileRawEncrypted || precheck.encrypted) {
+                    encryptionFlagDetected = true
+                    if (!isSplit && manifest == null) {
+                        resolveEncryptedManifestIfNeeded()
+                        effectiveUnverifiedStore = unverifiedStoreApp ||
+                            (detectImpostorStore && OfficialAppStores.isOfficial(manifest?.packageName))
+                    }
+                    runCatching { scanFileWithRawReader(file, isSplit) }
+                        .onFailure { err ->
+                            codeComplete = false
+                            if (!isSplit) {
+                                reasons += "Unreadable encrypted APK structure: ${err.javaClass.simpleName}"
+                            } else {
+                                unreadableSplitCount++
+                                reasons += "Split ${file.name}: unreadable APK archive"
+                            }
+                        }
+                    continue
+                }
                 if (!isSplit) {
                     val res = when {
                         effectiveUnverifiedStore ->
                             unverifiedStoreFallback(manifest?.packageName ?: label, primarySha, ScanCoverage.PARTIAL)
-                        corruptAsNotScanned && e.message?.contains("encrypt", ignoreCase = true) == true ->
-                            SplitArchiveScanner.notScannedResult(label, "archive is encrypted or password-protected")
                         corruptAsNotScanned ->
                             SplitArchiveScanner.notScannedResult(label, "archive is corrupted or unreadable")
                         else -> ScanResult(label, primarySha, Verdict.SUSPICIOUS,
@@ -697,6 +977,17 @@ object ScanEngine {
                 codeComplete = false
                 reasons += "Split ${file.name}: unreadable APK archive"
             } catch (e: Exception) {
+                if (HeuristicPolicy.isEncryptionZipException(e)) {
+                    encryptionFlagDetected = true
+                    if (!isSplit && manifest == null) {
+                        resolveEncryptedManifestIfNeeded()
+                        effectiveUnverifiedStore = unverifiedStoreApp ||
+                            (detectImpostorStore && OfficialAppStores.isOfficial(manifest?.packageName))
+                    }
+                    runCatching { scanFileWithRawReader(file, isSplit) }
+                        .onFailure { codeComplete = false }
+                    continue
+                }
                 if (!isSplit) {
                     val res = when {
                         effectiveUnverifiedStore ->
@@ -733,9 +1024,29 @@ object ScanEngine {
             dexReports = dexReports,
             isSideload = isSideload,
             initialReasons = reasons,
+            encryptionFlagDetected = encryptionFlagDetected,
+            deceptiveDoubleExtension = deceptiveDoubleExtension,
             unverifiedStoreFallback = unverifiedStoreFallback
         )
     }
+
+    private fun maxArchiveUncompressedBytes(maxApkBytes: Long): Long = maxOf(
+        SplitArchiveScanner.DEFAULT_MAX_TOTAL_INFLATED,
+        minOf(SplitArchiveScanner.LARGE_MAX_TOTAL_INFLATED, maxApkBytes * 6L)
+    )
+
+    private fun readManifestViaRawReader(raw: RawApkZipReader, fileLen: Long): ApkManifestInfo? = runCatching {
+        val entry = raw.findEntry("AndroidManifest.xml") ?: return@runCatching null
+        if (entry.uncompressedSize > BinaryManifestParser.MAX_MANIFEST_BYTES) return@runCatching null
+        val effectiveComp = if (entry.cdMethod != RawApkZipReader.METHOD_STORED && entry.compressedSize == 0L) 0L
+        else SplitArchiveScanner.effectiveCompressedBytes(entry.compressedSize, fileLen)
+        if (entry.uncompressedSize > 0L && SplitArchiveScanner.exceedsCompressionRatio(entry.uncompressedSize, effectiveComp)) {
+            return@runCatching null
+        }
+        val bytes = raw.readEntryBytes(entry, BinaryManifestParser.MAX_MANIFEST_BYTES.toLong())
+        if (SplitArchiveScanner.exceedsCompressionRatio(bytes.size.toLong(), effectiveComp)) return@runCatching null
+        BinaryManifestParser.parse(bytes)
+    }.getOrNull()
 
     internal fun evaluateMergedFindings(
         label: String,
@@ -755,6 +1066,8 @@ object ScanEngine {
         dexReports: List<DexLite.Report>,
         isSideload: Boolean,
         initialReasons: List<String>,
+        encryptionFlagDetected: Boolean = false,
+        deceptiveDoubleExtension: Boolean = false,
         unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult
     ): PackageApkScanDetail {
         val reasons = initialReasons.toMutableList()
@@ -790,9 +1103,16 @@ object ScanEngine {
             )
         }
 
+        val antiAnalysis = HeuristicPolicy.assessAntiAnalysis(
+            encryptionFlagDetected = encryptionFlagDetected,
+            deceptiveDoubleExtension = deceptiveDoubleExtension
+        )
         val perms = manifest?.requestedPermissions ?: emptySet()
         val accessibilityService = manifest?.hasAccessibilityService == true
-        if (HeuristicPolicy.dangerousUnverifiedStore(effectiveUnverifiedStore, accessibilityService, perms)) {
+        val isDangerousUnverifiedStore = HeuristicPolicy.dangerousUnverifiedStore(effectiveUnverifiedStore, accessibilityService, perms)
+        val isDangerousSideload = HeuristicPolicy.dangerousSideload(isSideload, perms)
+
+        if (isDangerousUnverifiedStore && antiAnalysis.markers.isEmpty()) {
             val hasSms = HeuristicPolicy.hasSmsPermission(perms)
             return PackageApkScanDetail(
                 ScanResult(manifest?.packageName ?: label, primarySha, Verdict.SUSPICIOUS,
@@ -800,7 +1120,7 @@ object ScanEngine {
                 inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
             )
         }
-        if (HeuristicPolicy.dangerousSideload(isSideload, perms)) {
+        if (isDangerousSideload && antiAnalysis.markers.isEmpty()) {
             val explanation = if (accessibilityService)
                 "High-risk: not installed through an official app store; requests SMS access and Accessibility control. Recommend uninstalling; malware not proven."
             else "High-risk: not installed through an official app store and requests SMS access. Recommend uninstalling; malware not proven."
@@ -810,7 +1130,7 @@ object ScanEngine {
                 inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
             )
         }
-        if (manifest == null) {
+        if (manifest == null && antiAnalysis.markers.isEmpty()) {
             val pkgReasons = mutableListOf("Unreadable APK metadata: cannot verify requested permissions or code. Review before installing.")
             if (effectiveUnverifiedStore) pkgReasons += unverifiedStoreReason(label)
             return PackageApkScanDetail(
@@ -818,19 +1138,32 @@ object ScanEngine {
                 inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
             )
         }
-        val resolvedPkgName = manifest.packageName ?: label
         val dexFailedCompletely = !hasDex || (analyzeCode && failedDex > 0 && inspectedDex == 0)
-        if (dexFailedCompletely) {
+        if (manifest != null && dexFailedCompletely && antiAnalysis.markers.isEmpty()) {
             val dexReasons = reasons.filterNot { it.startsWith("Code inspection not needed") }.toMutableList()
             dexReasons += "Unreadable DEX code; DEX analysis failed completely. Review this APK before installing."
-            if (effectiveUnverifiedStore) dexReasons += unverifiedStoreReason(resolvedPkgName)
+            if (effectiveUnverifiedStore) dexReasons += unverifiedStoreReason(manifest.packageName ?: label)
             return PackageApkScanDetail(
-                ScanResult(resolvedPkgName, primarySha, Verdict.SUSPICIOUS, dexReasons, 75, ScanCoverage.PARTIAL),
+                ScanResult(manifest.packageName ?: label, primarySha, Verdict.SUSPICIOUS, dexReasons, 75, ScanCoverage.PARTIAL),
                 inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
             )
         }
 
+        val resolvedPkgName = manifest?.packageName ?: label
         var score = 0
+        if (antiAnalysis.scoreBonus > 0) {
+            score += antiAnalysis.scoreBonus
+            // Place any High-risk anti-analysis headline first; keep detailed markers right after.
+            val nonHighRiskAntiReasons = antiAnalysis.reasons.filterNot { it.startsWith("High-risk:") }
+            reasons.addAll(0, nonHighRiskAntiReasons)
+            antiAnalysis.reasons.firstOrNull { it.startsWith("High-risk:") }?.let { reasons.add(0, it) }
+        }
+        if (manifest == null) {
+            reasons += "Unreadable APK metadata: cannot verify requested permissions or code. Review before installing."
+        } else if (dexFailedCompletely) {
+            reasons += "Unreadable DEX code; DEX analysis failed completely. Review this APK before installing."
+        }
+
         val scoredPermissions = mapOf(
             "android.permission.SEND_SMS" to 20,
             "android.permission.READ_SMS" to 15,
@@ -900,6 +1233,26 @@ object ScanEngine {
         else if (codeRefs.isNotEmpty()) reasons += "DEX method references only (not proven called): ${codeRefs.sorted().joinToString(", ")}"
         if (analyzeCode && !effectiveCodeComplete) reasons += "Code analysis limited by device safety limits"
 
+        if (isDangerousUnverifiedStore) {
+            val hasSms = HeuristicPolicy.hasSmsPermission(perms)
+            reasons.add(0, dangerousUnverifiedStoreReason(hasSms, accessibilityService))
+            score = maxOf(score, 95)
+            return PackageApkScanDetail(
+                ScanResult(resolvedPkgName, primarySha, Verdict.SUSPICIOUS, reasons, score, coverage),
+                inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
+            )
+        }
+        if (isDangerousSideload) {
+            val explanation = if (accessibilityService)
+                "High-risk: not installed through an official app store; requests SMS access and Accessibility control. Recommend uninstalling; malware not proven."
+            else "High-risk: not installed through an official app store and requests SMS access. Recommend uninstalling; malware not proven."
+            reasons.add(0, explanation)
+            score = maxOf(score, 95)
+            return PackageApkScanDetail(
+                ScanResult(resolvedPkgName, primarySha, Verdict.SUSPICIOUS, reasons, score, coverage),
+                inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
+            )
+        }
         if (effectiveUnverifiedStore) {
             reasons += unverifiedStoreReason(resolvedPkgName)
             return PackageApkScanDetail(
@@ -907,14 +1260,16 @@ object ScanEngine {
                 inspected = true, skippedFiles = skippedFiles, apkHashes = hashes
             )
         }
-        val verdict = if (HeuristicPolicy.suspicious(
-                score,
-                "android.permission.SEND_SMS" in perms || correlatedCode || loaderInstall ||
-                    highRiskAccessibility || dexAssessment.escalate
-            )) Verdict.SUSPICIOUS else Verdict.UNKNOWN
+        if (manifest == null || dexFailedCompletely) {
+            score = maxOf(score, 75)
+        }
+        val suspiciousTrigger = "android.permission.SEND_SMS" in perms || correlatedCode || loaderInstall ||
+            highRiskAccessibility || dexAssessment.escalate || antiAnalysis.markers.isNotEmpty() ||
+            manifest == null || dexFailedCompletely
+        val verdict = if (HeuristicPolicy.suspicious(score, suspiciousTrigger)) Verdict.SUSPICIOUS else Verdict.UNKNOWN
 
         if (!effectiveUnverifiedStore && HeuristicPolicy.overlayRisk(isSideload, perms) &&
-            verdict != Verdict.SUSPICIOUS && !accessibilityService) {
+            verdict != Verdict.SUSPICIOUS && !accessibilityService && antiAnalysis.markers.isEmpty() && !dexFailedCompletely) {
             return PackageApkScanDetail(
                 ScanResult(resolvedPkgName, primarySha, Verdict.UNKNOWN,
                     listOf("Overlay permission requested: this app can ask to appear over other apps. Review before granting."),
@@ -930,6 +1285,9 @@ object ScanEngine {
     }
 
     internal fun readManifestFromApkFile(file: File): ApkManifestInfo? = runCatching {
+        if (RawApkZipReader.openOrNull(file)?.use { it.hasAnyEncryptionIndicator() } == true) {
+            return@runCatching null
+        }
         val fileLen = file.length()
         ZipFile(file).use { zip ->
             val entry = zip.getEntry("AndroidManifest.xml") ?: return@use null
@@ -974,7 +1332,8 @@ object ScanEngine {
             lowRam = lowRam,
             cancel = cancel,
             matchHash = { sha -> ThreatStore.match(c, sha) },
-            manifestProvider = { f -> archiveManifestInfo(c, f) ?: readManifestFromApkFile(f) }
+            manifestProvider = { f -> archiveManifestInfo(c, f) ?: readManifestFromApkFile(f) },
+            encryptedManifestProvider = { f -> ApkManifestFallback.extract(c.packageManager, f) }
         )
     }
 
@@ -988,7 +1347,8 @@ object ScanEngine {
         hardMaxBytes: Long = SplitArchiveScanner.HARD_MAX_ARCHIVE_BYTES,
         hashFile: (File) -> String? = ::sha256,
         matchHash: (String) -> ThreatStore.MatchSource = { ThreatStore.MatchSource.NONE },
-        manifestProvider: (File) -> ApkManifestInfo? = ::readManifestFromApkFile
+        manifestProvider: (File) -> ApkManifestInfo? = ::readManifestFromApkFile,
+        encryptedManifestProvider: (File) -> ApkManifestInfo? = { null }
     ): ScanResult {
         val kind = SplitArchiveScanner.classifyFileName(file.name)
         if (kind == SplitArchiveScanner.ArchiveKind.UNSUPPORTED_ARCHIVE) {
@@ -1034,13 +1394,12 @@ object ScanEngine {
             maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
             maxTotalUncompressed = maxTotalUncompressed
         )
-        if (precheck.encrypted || precheck.zipBomb || precheck.entryLimitExceeded) {
+        if (!precheck.encrypted && (precheck.zipBomb || precheck.entryLimitExceeded)) {
             val sha = hashFile(file)
             if (sha != null) {
                 maliciousMatchResult(label, sha, matchHash(sha))?.let { return it }
             }
             return when {
-                precheck.encrypted -> SplitArchiveScanner.notScannedResult(label, "archive is encrypted or password-protected")
                 precheck.zipBomb -> SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits")
                 else -> SplitArchiveScanner.notScannedResult(label, "archive exceeds safe inspection limits")
             }
@@ -1059,7 +1418,8 @@ object ScanEngine {
             cancel = cancel,
             hashFile = hashFile,
             matchHash = matchHash,
-            manifestProvider = manifestProvider
+            manifestProvider = manifestProvider,
+            encryptedManifestProvider = encryptedManifestProvider
         ).result
     }
 }

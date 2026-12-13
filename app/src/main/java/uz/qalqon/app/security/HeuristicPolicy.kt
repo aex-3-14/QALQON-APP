@@ -1,11 +1,115 @@
 package uz.qalqon.app.security
 
+import java.util.Locale
+import java.util.zip.ZipException
+
 /** Manifest-based rule; no claimed proof of malicious code execution.
  * A sideloaded application must both declare a real AccessibilityService protected
  * by BIND_ACCESSIBILITY_SERVICE and request SMS reading, receiving or sending.
  * Other sideloaded apps are not classified as malicious on origin alone.
  */
 object HeuristicPolicy {
+    enum class ApkAntiAnalysisMarker {
+        APK_FAKE_ENCRYPTION_ANTI_ANALYSIS,
+        DECEPTIVE_DOUBLE_EXTENSION
+    }
+
+    data class AntiAnalysisAssessment(
+        val markers: Set<ApkAntiAnalysisMarker>,
+        val scoreBonus: Int,
+        val isHighRisk: Boolean,
+        val reasons: List<String>
+    )
+
+    const val SCORE_APK_FAKE_ENCRYPTION = 75
+    const val SCORE_DECEPTIVE_DOUBLE_EXTENSION = 20
+    const val SCORE_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO = 25
+
+    const val REASON_HIGH_RISK_FAKE_ENC_DOUBLE_EXT =
+        "High-risk: APK uses fake ZIP encryption (0x0001) combined with a deceptive double extension. Avoid installing this file."
+    const val REASON_FAKE_ENCRYPTION =
+        "Anti-analysis: APK sets ZIP encryption flag (0x0001) to evade static inspection (+$SCORE_APK_FAKE_ENCRYPTION heuristic)"
+    const val REASON_DECEPTIVE_DOUBLE_EXTENSION =
+        "Deceptive double file extension masquerading as a non-APK file (+$SCORE_DECEPTIVE_DOUBLE_EXTENSION heuristic)"
+    const val REASON_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO =
+        "Combined fake encryption and deceptive extension evasion pattern (+$SCORE_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO combo penalty)"
+
+    private val BIDI_AND_INVISIBLE_CHARS = Regex("[\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]")
+    private val DECEPTIVE_DOUBLE_EXT_REGEX =
+        Regex("(?i).+\\.(jpe?g|png|gif|webp|bmp|heic|pdf|docx?|xlsx?|pptx?|txt|mp3|mp4|mov|avi|zip|rar)\\.apk$")
+
+    fun normalizeFileName(rawName: String): String =
+        rawName.substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(BIDI_AND_INVISIBLE_CHARS, "")
+            .trim()
+
+    fun hasDeceptiveDoubleExtension(fileName: String?): Boolean {
+        if (fileName.isNullOrBlank()) return false
+        val normalized = normalizeFileName(fileName)
+        return normalized.isNotEmpty() && DECEPTIVE_DOUBLE_EXT_REGEX.matches(normalized)
+    }
+
+    fun isEncryptionZipException(error: Throwable?): Boolean {
+        var current = error
+        val visited = HashSet<Throwable>(4)
+        var depth = 0
+        while (current != null && depth++ < 16 && visited.add(current)) {
+            if (current is ZipException) {
+                val msg = current.message?.lowercase(Locale.ROOT).orEmpty()
+                if ("encrypt" in msg || "password" in msg || "bit 0" in msg) {
+                    return true
+                }
+            }
+            current = current.cause
+        }
+        return false
+    }
+
+    fun assessAntiAnalysis(
+        encryptionFlagDetected: Boolean,
+        deceptiveDoubleExtension: Boolean
+    ): AntiAnalysisAssessment {
+        if (!encryptionFlagDetected && !deceptiveDoubleExtension) {
+            return AntiAnalysisAssessment(
+                markers = emptySet(),
+                scoreBonus = 0,
+                isHighRisk = false,
+                reasons = emptyList()
+            )
+        }
+        val markers = LinkedHashSet<ApkAntiAnalysisMarker>(2)
+        val reasons = ArrayList<String>(4)
+        var scoreBonus = 0
+        var isHighRisk = false
+        if (encryptionFlagDetected && deceptiveDoubleExtension) {
+            markers += ApkAntiAnalysisMarker.APK_FAKE_ENCRYPTION_ANTI_ANALYSIS
+            markers += ApkAntiAnalysisMarker.DECEPTIVE_DOUBLE_EXTENSION
+            isHighRisk = true
+            scoreBonus = SCORE_APK_FAKE_ENCRYPTION +
+                SCORE_DECEPTIVE_DOUBLE_EXTENSION +
+                SCORE_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO
+            reasons += REASON_HIGH_RISK_FAKE_ENC_DOUBLE_EXT
+            reasons += REASON_FAKE_ENCRYPTION
+            reasons += REASON_DECEPTIVE_DOUBLE_EXTENSION
+            reasons += REASON_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO
+        } else if (encryptionFlagDetected) {
+            markers += ApkAntiAnalysisMarker.APK_FAKE_ENCRYPTION_ANTI_ANALYSIS
+            scoreBonus = SCORE_APK_FAKE_ENCRYPTION
+            reasons += REASON_FAKE_ENCRYPTION
+        } else {
+            markers += ApkAntiAnalysisMarker.DECEPTIVE_DOUBLE_EXTENSION
+            scoreBonus = SCORE_DECEPTIVE_DOUBLE_EXTENSION
+            reasons += REASON_DECEPTIVE_DOUBLE_EXTENSION
+        }
+        return AntiAnalysisAssessment(
+            markers = markers,
+            scoreBonus = scoreBonus,
+            isHighRisk = isHighRisk,
+            reasons = reasons
+        )
+    }
+
     fun suspicious(score: Int, sendSmsPermission: Boolean) = score >= 75 && sendSmsPermission
     private val SMS = setOf(
         "android.permission.SEND_SMS", "android.permission.READ_SMS",

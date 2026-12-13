@@ -16,7 +16,7 @@ import java.security.MessageDigest
 object ScanCache {
     private const val ANALYSIS_TTL = 24L * 60 * 60 * 1000
     private const val HASH_TTL = 7L * 24 * 60 * 60 * 1000
-    private const val POLICY_PREFIX = "heuristics14-verified-stores:v6:api30-splits-dexlite"
+    private const val POLICY_PREFIX = "heuristics14-verified-stores:v7:api30-splits-dexlite"
     private fun analysis(c: Context) = c.getSharedPreferences("installed_apk_analysis", Context.MODE_PRIVATE)
     private fun fingerprints(c: Context) = c.getSharedPreferences("installed_apk_sha256", Context.MODE_PRIVATE)
     private fun id(f: File): String = idForText(f.absolutePath)
@@ -166,6 +166,7 @@ object ScanCache {
             matchHash = { sha -> ThreatStore.match(c, sha) },
             manifestProvider = { f -> ScanEngine.archiveManifestInfo(c, f) },
             fallbackManifestProvider = { ScanEngine.installedManifestInfo(c, label) },
+            encryptedManifestProvider = { f -> ApkManifestFallback.extract(c.packageManager, f) },
             unverifiedStoreFallback = { pkgName, sha, cov -> ScanEngine.unverifiedStoreFallbackResult(c, pkgName, sha, cov) }
         )
         if (!cancel() && detail.result.coverage != ScanCoverage.NOT_ANALYZED) {

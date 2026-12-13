@@ -78,12 +78,22 @@ internal object SplitArchiveScanner {
     }
 
     fun classifyFileName(fileName: String): ArchiveKind? {
-        val lower = fileName.trim().lowercase(Locale.ROOT)
+        val lower = HeuristicPolicy.normalizeFileName(fileName).lowercase(Locale.ROOT)
         return when {
             lower.endsWith(".apk") -> ArchiveKind.APK
             lower.endsWith(".apks") || lower.endsWith(".xapk") || lower.endsWith(".apkm") -> ArchiveKind.SPLIT_ARCHIVE
             lower.endsWith(".rar") || lower.endsWith(".7z") -> ArchiveKind.UNSUPPORTED_ARCHIVE
             else -> null
+        }
+    }
+
+    fun isApkScanLabel(label: String): Boolean {
+        val lower = HeuristicPolicy.normalizeFileName(label).lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".apk") -> true
+            lower.endsWith(".zip") || lower.endsWith(".apks") || lower.endsWith(".xapk") ||
+                lower.endsWith(".apkm") || lower.endsWith(".rar") || lower.endsWith(".7z") -> false
+            else -> true
         }
     }
 
@@ -147,6 +157,7 @@ internal object SplitArchiveScanner {
             raf.seek(cdOffset)
             val header = ByteArray(46)
             var declaredTotalUncompressed = 0L
+            var encrypted = false
             var zipBomb = false
             var bombDetail = ""
             val spans = ArrayList<LocalSpan>(minOf(limit, 256))
@@ -160,12 +171,7 @@ internal object SplitArchiveScanner {
                 if ((flags and 0x0001) != 0 || (flags and 0x0040) != 0 ||
                     (flags and 0x2000) != 0 || method == 99
                 ) {
-                    return@runCatching ZipPrecheckResult(
-                        encrypted = true,
-                        zipBomb = false,
-                        entryLimitExceeded = false,
-                        detail = "encrypted zip entry"
-                    )
+                    encrypted = true
                 }
                 val compSize = hb.getInt(20).toLong() and 0xFFFFFFFFL
                 val uncompSize = hb.getInt(24).toLong() and 0xFFFFFFFFL
@@ -212,10 +218,14 @@ internal object SplitArchiveScanner {
                 }
             }
             ZipPrecheckResult(
-                encrypted = false,
+                encrypted = encrypted,
                 zipBomb = zipBomb,
                 entryLimitExceeded = totalEntries > maxEntries,
-                detail = bombDetail
+                detail = when {
+                    zipBomb -> bombDetail
+                    encrypted -> "encrypted zip entry"
+                    else -> ""
+                }
             )
         }
     }.getOrDefault(ZipPrecheckResult(encrypted = false, zipBomb = false, entryLimitExceeded = false))
@@ -402,7 +412,8 @@ internal object SplitArchiveScanner {
         sizeLimitAsArchiveLimit: Boolean = false,
         outerCompressedBytesProvider: (() -> Long)? = null,
         maxInnerTotalInflated: Long = LARGE_MAX_TOTAL_INFLATED,
-        trackCumulativeInnerInflated: (Long) -> Unit = {}
+        trackCumulativeInnerInflated: (Long) -> Unit = {},
+        computeHashOnEncryption: Boolean = false
     ): ScanResult? {
         val digestStream = BoundedDigestInputStream(
             delegate = rawEntryStream,
@@ -429,148 +440,173 @@ internal object SplitArchiveScanner {
             trackCumulativeInnerInflated(delta)
         }
         var sawInnerManifest = false
-        ZipInputStream(NonClosingInputStream(digestStream)).use { innerZip ->
-            var innerEntries = 0
-            while (true) {
-                if (cancel()) throw ScanCancelledException()
-                val inner = try {
-                    innerZip.nextEntry
-                } catch (e: ZipException) {
-                    if (e.message?.contains("encrypt", ignoreCase = true) == true) {
-                        throw EncryptedArchiveException("Embedded APK contains encrypted entries")
-                    }
-                    throw e
-                } ?: break
-                if (++innerEntries > MAX_INNER_ENTRIES) {
-                    throw ArchiveLimitException("Embedded APK exceeds entry count limit")
-                }
-                if (inner.isDirectory) {
-                    innerZip.closeEntry()
-                    continue
-                }
-                val entryStartCompressed = digestStream.bytesRead
-                val entryCompProvider: () -> Long = {
-                    (digestStream.bytesRead - entryStartCompressed).coerceAtLeast(0L) + ZIP_STREAM_BUFFER_SLACK_BYTES
-                }
-                val innerDeclaredComp = if (inner.method != ZipEntry.STORED && inner.compressedSize == 0L) 0L else inner.compressedSize
-                if (inner.size > maxInnerTotalInflated ||
-                    (inner.size > 0L && inner.size > maxInnerTotalInflated - apkInnerInflated)
-                ) {
-                    throw ZipBombException("Embedded APK entry exceeds safe uncompressed limit")
-                }
-                if (inner.size > RATIO_CHECK_THRESHOLD_BYTES &&
-                    (innerDeclaredComp == 0L || (innerDeclaredComp > 0L &&
-                        exceedsCompressionRatio(inner.size, innerDeclaredComp, maxCompressionRatio)))
-                ) {
-                    throw ZipBombException("Inner entry compression ratio exceeds safe limit")
-                }
-                var entryBytesRead = 0L
-                var entryFullyConsumed = false
-                val onInnerRead: (Long) -> Unit = { delta ->
-                    entryBytesRead += delta
-                    trackInner(delta)
-                }
-                val name = inner.name
-                if (name == "AndroidManifest.xml") {
-                    sawInnerManifest = true
-                    val manifestBytes = readBoundedBytes(
-                        input = innerZip,
-                        maxBytes = BinaryManifestParser.MAX_MANIFEST_BYTES.toLong(),
-                        compressedSize = innerDeclaredComp,
-                        maxCompressionRatio = maxCompressionRatio,
-                        cancel = cancel,
-                        onBytesRead = onInnerRead,
-                        compressedBytesProvider = entryCompProvider
-                    )
-                    if (manifestBytes != null) {
-                        entryFullyConsumed = true
-                        BinaryManifestParser.parse(manifestBytes)?.let { parsed ->
-                            state.manifestParsed = true
-                            if (isPrimary || state.mergedPackageName == null) {
-                                parsed.packageName?.let { state.mergedPackageName = it }
-                            }
-                            state.mergedPermissions.addAll(parsed.requestedPermissions)
-                            if (parsed.hasAccessibilityService) state.hasAccessibilityService = true
+        try {
+            ZipInputStream(NonClosingInputStream(digestStream)).use { innerZip ->
+                var innerEntries = 0
+                while (true) {
+                    if (cancel()) throw ScanCancelledException()
+                    val inner = try {
+                        innerZip.nextEntry
+                    } catch (e: ZipException) {
+                        if (HeuristicPolicy.isEncryptionZipException(e)) {
+                            throw EncryptedArchiveException("Embedded APK contains encrypted entries")
                         }
+                        throw e
+                    } ?: break
+                    if (++innerEntries > MAX_INNER_ENTRIES) {
+                        throw ArchiveLimitException("Embedded APK exceeds entry count limit")
                     }
-                } else if (name.matches(Regex("classes(\\d+)?\\.dex"))) {
-                    state.hasDex = true
-                    state.dexCount++
-                    if (System.nanoTime() > analysisDeadline) {
-                        state.codeComplete = false
-                        state.limitedDex++
-                        state.reasons += "APK DEX time budget reached; remaining DEX metadata only"
-                    } else if (inner.size in 0L until 112L) {
-                        state.codeComplete = false
-                        state.failedDex++
-                        state.reasons += "DEX $name: invalid or truncated DEX header"
-                    } else if (inner.size > dexBudget ||
-                        (inner.size > 0L && inner.size > aggregateDexBudget - state.totalDexInflated)
+                    if (inner.isDirectory) {
+                        innerZip.closeEntry()
+                        continue
+                    }
+                    val entryStartCompressed = digestStream.bytesRead
+                    val entryCompProvider: () -> Long = {
+                        (digestStream.bytesRead - entryStartCompressed).coerceAtLeast(0L) + ZIP_STREAM_BUFFER_SLACK_BYTES
+                    }
+                    val innerDeclaredComp = if (inner.method != ZipEntry.STORED && inner.compressedSize == 0L) 0L else inner.compressedSize
+                    if (inner.size > maxInnerTotalInflated ||
+                        (inner.size > 0L && inner.size > maxInnerTotalInflated - apkInnerInflated)
                     ) {
-                        state.codeComplete = false
-                        state.limitedDex++
-                        state.reasons += "DEX $name metadata enumerated; size/budget prevents code analysis"
-                    } else {
-                        val remainingAggregate = (aggregateDexBudget - state.totalDexInflated).coerceAtLeast(0L)
-                        val allowedDex = minOf(dexBudget, remainingAggregate)
-                        val dexBytes = readBoundedBytes(
+                        throw ZipBombException("Embedded APK entry exceeds safe uncompressed limit")
+                    }
+                    if (inner.size > RATIO_CHECK_THRESHOLD_BYTES &&
+                        (innerDeclaredComp == 0L || (innerDeclaredComp > 0L &&
+                            exceedsCompressionRatio(inner.size, innerDeclaredComp, maxCompressionRatio)))
+                    ) {
+                        throw ZipBombException("Inner entry compression ratio exceeds safe limit")
+                    }
+                    var entryBytesRead = 0L
+                    var entryFullyConsumed = false
+                    val onInnerRead: (Long) -> Unit = { delta ->
+                        entryBytesRead += delta
+                        trackInner(delta)
+                    }
+                    val name = inner.name
+                    if (name == "AndroidManifest.xml") {
+                        sawInnerManifest = true
+                        val manifestBytes = readBoundedBytes(
                             input = innerZip,
-                            maxBytes = allowedDex,
+                            maxBytes = BinaryManifestParser.MAX_MANIFEST_BYTES.toLong(),
                             compressedSize = innerDeclaredComp,
                             maxCompressionRatio = maxCompressionRatio,
                             cancel = cancel,
                             onBytesRead = onInnerRead,
                             compressedBytesProvider = entryCompProvider
                         )
-                        if (dexBytes == null) {
+                        if (manifestBytes != null) {
+                            entryFullyConsumed = true
+                            BinaryManifestParser.parse(manifestBytes)?.let { parsed ->
+                                state.manifestParsed = true
+                                if (isPrimary || state.mergedPackageName == null) {
+                                    parsed.packageName?.let { state.mergedPackageName = it }
+                                }
+                                state.mergedPermissions.addAll(parsed.requestedPermissions)
+                                if (parsed.hasAccessibilityService) state.hasAccessibilityService = true
+                            }
+                        }
+                    } else if (RawApkZipReader.DEX_ENTRY_REGEX.matches(name)) {
+                        state.hasDex = true
+                        state.dexCount++
+                        if (System.nanoTime() > analysisDeadline) {
+                            state.codeComplete = false
+                            state.limitedDex++
+                            state.reasons += "APK DEX time budget reached; remaining DEX metadata only"
+                        } else if (inner.size in 0L until 112L) {
+                            state.codeComplete = false
+                            state.failedDex++
+                            state.reasons += "DEX $name: invalid or truncated DEX header"
+                        } else if (inner.size > dexBudget ||
+                            (inner.size > 0L && inner.size > aggregateDexBudget - state.totalDexInflated)
+                        ) {
                             state.codeComplete = false
                             state.limitedDex++
                             state.reasons += "DEX $name metadata enumerated; size/budget prevents code analysis"
                         } else {
-                            entryFullyConsumed = true
-                            if (dexBytes.size < 112) {
+                            val remainingAggregate = (aggregateDexBudget - state.totalDexInflated).coerceAtLeast(0L)
+                            val allowedDex = minOf(dexBudget, remainingAggregate)
+                            val dexBytes = readBoundedBytes(
+                                input = innerZip,
+                                maxBytes = allowedDex,
+                                compressedSize = innerDeclaredComp,
+                                maxCompressionRatio = maxCompressionRatio,
+                                cancel = cancel,
+                                onBytesRead = onInnerRead,
+                                compressedBytesProvider = entryCompProvider
+                            )
+                            if (dexBytes == null) {
                                 state.codeComplete = false
-                                state.failedDex++
-                                state.reasons += "DEX $name: invalid or truncated DEX header"
+                                state.limitedDex++
+                                state.reasons += "DEX $name metadata enumerated; size/budget prevents code analysis"
                             } else {
-                                state.totalDexInflated += dexBytes.size
-                                val report = DexLite.analyze(dexBytes)
-                                when (report.status) {
-                                    DexLite.Status.COMPLETE -> {
-                                        state.dexReports.add(report)
-                                        state.inspectedDex++
-                                    }
-                                    DexLite.Status.LIMITED -> {
-                                        state.dexReports.add(report)
-                                        state.inspectedDex++
-                                        state.limitedDex++
-                                        state.codeComplete = false
-                                        state.reasons += "DEX $name: ${report.note.ifBlank { "analysis limit reached" }}"
-                                    }
-                                    DexLite.Status.FAILED -> {
-                                        state.failedDex++
-                                        state.codeComplete = false
-                                        state.reasons += "DEX $name: ${report.note.ifBlank { "DEX analysis failed" }}"
+                                entryFullyConsumed = true
+                                if (!RawApkZipReader.isDexPayload(dexBytes) || dexBytes.size < 112) {
+                                    state.codeComplete = false
+                                    state.failedDex++
+                                    state.reasons += "DEX $name: invalid or truncated DEX header"
+                                } else {
+                                    state.totalDexInflated += dexBytes.size
+                                    val report = DexLite.analyze(dexBytes)
+                                    when (report.status) {
+                                        DexLite.Status.COMPLETE -> {
+                                            state.dexReports.add(report)
+                                            state.inspectedDex++
+                                        }
+                                        DexLite.Status.LIMITED -> {
+                                            state.dexReports.add(report)
+                                            state.inspectedDex++
+                                            state.limitedDex++
+                                            state.codeComplete = false
+                                            state.reasons += "DEX $name: ${report.note.ifBlank { "analysis limit reached" }}"
+                                        }
+                                        DexLite.Status.FAILED -> {
+                                            state.failedDex++
+                                            state.codeComplete = false
+                                            state.reasons += "DEX $name: ${report.note.ifBlank { "DEX analysis failed" }}"
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                    if (!entryFullyConsumed) {
+                        drainEntryBounded(
+                            input = innerZip,
+                            alreadyRead = entryBytesRead,
+                            maxEntryBytes = maxInnerTotalInflated,
+                            compressedSize = innerDeclaredComp,
+                            compressedBytesProvider = entryCompProvider,
+                            maxCompressionRatio = maxCompressionRatio,
+                            cancel = cancel,
+                            onBytesRead = onInnerRead
+                        )
+                    }
+                    innerZip.closeEntry()
                 }
-                if (!entryFullyConsumed) {
-                    drainEntryBounded(
-                        input = innerZip,
-                        alreadyRead = entryBytesRead,
-                        maxEntryBytes = maxInnerTotalInflated,
-                        compressedSize = innerDeclaredComp,
-                        compressedBytesProvider = entryCompProvider,
-                        maxCompressionRatio = maxCompressionRatio,
-                        cancel = cancel,
-                        onBytesRead = onInnerRead
-                    )
-                }
-                innerZip.closeEntry()
             }
+        } catch (e: EncryptedArchiveException) {
+            if (computeHashOnEncryption) {
+                runCatching {
+                    digestStream.drainRemaining()
+                    val sha = digestStream.sha256Hex()
+                    state.apkHashes[entryName] = sha
+                    if (state.primarySha == null) state.primarySha = sha
+                }
+            }
+            throw e
+        } catch (e: ZipException) {
+            if (HeuristicPolicy.isEncryptionZipException(e)) {
+                if (computeHashOnEncryption) {
+                    runCatching {
+                        digestStream.drainRemaining()
+                        val sha = digestStream.sha256Hex()
+                        state.apkHashes[entryName] = sha
+                        if (state.primarySha == null) state.primarySha = sha
+                    }
+                }
+                throw EncryptedArchiveException("Embedded APK contains encrypted entries")
+            }
+            throw e
         }
         // Drain trailing Central Directory / EOCD bytes so SHA-256 matches the exact embedded APK bytes.
         digestStream.drainRemaining()
@@ -739,7 +775,7 @@ internal object SplitArchiveScanner {
         } catch (_: ArchiveLimitException) {
             notScannedResult(label, "archive exceeds safe inspection limits")
         } catch (e: ZipException) {
-            if (e.message?.contains("encrypt", ignoreCase = true) == true) {
+            if (HeuristicPolicy.isEncryptionZipException(e)) {
                 notScannedResult(label, "archive is encrypted or password-protected")
             } else {
                 notScannedResult(label, "archive is corrupted or unreadable")
@@ -748,6 +784,11 @@ internal object SplitArchiveScanner {
             notScannedResult(label, "archive is corrupted or unreadable")
         }
     }
+
+    internal data class ApkStreamOutcome(
+        val result: ScanResult,
+        val hitEncryption: Boolean = false
+    )
 
     /**
      * Streaming read-only scan for a single APK SAF stream without copying to cacheDir.
@@ -764,7 +805,33 @@ internal object SplitArchiveScanner {
         hardMaxBytes: Long = HARD_MAX_ARCHIVE_BYTES,
         maxTotalInflatedOverride: Long? = null,
         maxCompressionRatio: Long = MAX_COMPRESSION_RATIO
-    ): ScanResult {
+    ): ScanResult = scanApkStreamWithStatus(
+        input = input,
+        label = label,
+        allowLargeFiles = allowLargeFiles,
+        lowRam = lowRam,
+        detectImpostorStore = detectImpostorStore,
+        cancel = cancel,
+        matchHash = matchHash,
+        defaultMaxBytes = defaultMaxBytes,
+        hardMaxBytes = hardMaxBytes,
+        maxTotalInflatedOverride = maxTotalInflatedOverride,
+        maxCompressionRatio = maxCompressionRatio
+    ).result
+
+    internal fun scanApkStreamWithStatus(
+        input: InputStream,
+        label: String,
+        allowLargeFiles: Boolean = false,
+        lowRam: Boolean = false,
+        detectImpostorStore: Boolean = true,
+        cancel: () -> Boolean = { false },
+        matchHash: (String) -> ThreatStore.MatchSource = { ThreatStore.MatchSource.NONE },
+        defaultMaxBytes: Long = DEFAULT_MAX_ARCHIVE_BYTES,
+        hardMaxBytes: Long = HARD_MAX_ARCHIVE_BYTES,
+        maxTotalInflatedOverride: Long? = null,
+        maxCompressionRatio: Long = MAX_COMPRESSION_RATIO
+    ): ApkStreamOutcome {
         val maxStreamBytes = if (allowLargeFiles) hardMaxBytes else defaultMaxBytes
         val maxInnerTotalInflated = maxTotalInflatedOverride
             ?: if (allowLargeFiles) LARGE_MAX_TOTAL_INFLATED else DEFAULT_MAX_TOTAL_INFLATED
@@ -772,6 +839,36 @@ internal object SplitArchiveScanner {
         val aggregateDexBudget = if (lowRam) 30L * 1024 * 1024 else MAX_TOTAL_DEX
         val analysisDeadline = System.nanoTime() + if (lowRam) 1_800_000_000L else 3_500_000_000L
         val state = EmbeddedInspectionState()
+        val isApk = isApkScanLabel(label)
+        val deceptiveDoubleExt = isApk && HeuristicPolicy.hasDeceptiveDoubleExtension(label)
+        fun encryptedStreamOutcome(): ApkStreamOutcome {
+            state.primarySha?.let { sha ->
+                ScanEngine.maliciousMatchResult(label, sha, matchHash(sha))?.let { hit ->
+                    return ApkStreamOutcome(hit.copy(label = label), hitEncryption = true)
+                }
+            }
+            if (!isApk) {
+                return ApkStreamOutcome(
+                    notScannedResult(label, "archive is encrypted or password-protected"),
+                    hitEncryption = true
+                )
+            }
+            val anti = HeuristicPolicy.assessAntiAnalysis(
+                encryptionFlagDetected = true,
+                deceptiveDoubleExtension = deceptiveDoubleExt
+            )
+            return ApkStreamOutcome(
+                ScanResult(
+                    label = label,
+                    sha256 = state.primarySha,
+                    verdict = Verdict.SUSPICIOUS,
+                    reasons = anti.reasons,
+                    score = anti.scoreBonus,
+                    coverage = ScanCoverage.PARTIAL
+                ),
+                hitEncryption = true
+            )
+        }
         return try {
             val hit = inspectInnerApkStream(
                 entryName = label,
@@ -788,28 +885,36 @@ internal object SplitArchiveScanner {
                 trackOuterInflated = {},
                 matchHash = matchHash,
                 sizeLimitAsArchiveLimit = true,
-                maxInnerTotalInflated = maxInnerTotalInflated
+                maxInnerTotalInflated = maxInnerTotalInflated,
+                computeHashOnEncryption = isApk
             )
-            if (hit != null) return hit.copy(label = label)
-            finalizeSplitState(label, state, detectImpostorStore)
+            if (hit != null) return ApkStreamOutcome(hit.copy(label = label))
+            ApkStreamOutcome(
+                finalizeSplitState(
+                    label = label,
+                    state = state,
+                    detectImpostorStore = detectImpostorStore,
+                    deceptiveDoubleExtension = deceptiveDoubleExt
+                )
+            )
         } catch (_: ScanCancelledException) {
-            notScannedResult(label, "scan cancelled")
+            ApkStreamOutcome(notScannedResult(label, "scan cancelled"))
         } catch (_: EncryptedArchiveException) {
-            notScannedResult(label, "archive is encrypted or password-protected")
+            encryptedStreamOutcome()
         } catch (_: ArchiveSizeLimitException) {
-            notScannedResult(label, if (!allowLargeFiles) "file exceeds the 150 MB size limit" else "file exceeds the maximum safe scan size")
+            ApkStreamOutcome(notScannedResult(label, if (!allowLargeFiles) "file exceeds the 150 MB size limit" else "file exceeds the maximum safe scan size"))
         } catch (_: ZipBombException) {
-            notScannedResult(label, "archive exceeds safe zip-bomb limits")
+            ApkStreamOutcome(notScannedResult(label, "archive exceeds safe zip-bomb limits"))
         } catch (_: ArchiveLimitException) {
-            notScannedResult(label, "archive exceeds safe inspection limits")
+            ApkStreamOutcome(notScannedResult(label, "archive exceeds safe inspection limits"))
         } catch (e: ZipException) {
-            if (e.message?.contains("encrypt", ignoreCase = true) == true) {
-                notScannedResult(label, "archive is encrypted or password-protected")
+            if (HeuristicPolicy.isEncryptionZipException(e)) {
+                encryptedStreamOutcome()
             } else {
-                notScannedResult(label, "archive is corrupted or unreadable")
+                ApkStreamOutcome(notScannedResult(label, "archive is corrupted or unreadable"))
             }
         } catch (_: Exception) {
-            notScannedResult(label, "archive is corrupted or unreadable")
+            ApkStreamOutcome(notScannedResult(label, "archive is corrupted or unreadable"))
         }
     }
 
@@ -882,7 +987,7 @@ internal object SplitArchiveScanner {
                     val entry = try {
                         outerZip.nextEntry
                     } catch (e: ZipException) {
-                        if (e.message?.contains("encrypt", ignoreCase = true) == true) {
+                        if (HeuristicPolicy.isEncryptionZipException(e)) {
                             throw EncryptedArchiveException("Archive is encrypted")
                         }
                         throw e
@@ -959,7 +1064,7 @@ internal object SplitArchiveScanner {
         } catch (_: ArchiveLimitException) {
             notScannedResult(label, "archive exceeds safe inspection limits")
         } catch (e: ZipException) {
-            if (e.message?.contains("encrypt", ignoreCase = true) == true) {
+            if (HeuristicPolicy.isEncryptionZipException(e)) {
                 notScannedResult(label, "archive is encrypted or password-protected")
             } else {
                 notScannedResult(label, "archive is corrupted or unreadable")
@@ -972,7 +1077,8 @@ internal object SplitArchiveScanner {
     private fun finalizeSplitState(
         label: String,
         state: EmbeddedInspectionState,
-        detectImpostorStore: Boolean
+        detectImpostorStore: Boolean,
+        deceptiveDoubleExtension: Boolean = false
     ): ScanResult {
         if (state.missingBaseManifest && !state.manifestParsed) {
             return notScannedResult(label, "archive is corrupted or missing AndroidManifest.xml")
@@ -1003,6 +1109,7 @@ internal object SplitArchiveScanner {
             dexReports = state.dexReports,
             isSideload = true,
             initialReasons = state.reasons,
+            deceptiveDoubleExtension = deceptiveDoubleExtension,
             unverifiedStoreFallback = { pkgName, sha, cov ->
                 ScanEngine.unverifiedStoreFallbackForManifest(pkgName, sha, cov, manifest)
             }
