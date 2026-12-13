@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.3b (2026-12-13)
+
+- **Fake-Encrypted APK Scanning (`RawApkZipReader`, `ApkManifestFallback`):** Added read-only manual ZIP parser `RawApkZipReader` (EOCD, Central Directory, and Local File Header parsing via positional `FileChannel` reads) to detect general-purpose bit 0 (`0x0001`) encryption flags across Central Directory entries and critical Local File Headers and decode Stored or raw Deflate (`Inflater(nowrap = true)`) `classes*.dex` payloads with `Inflater.end()` cleanup and ZIP-bomb size caps. Added `ApkManifestFallback` using `PackageManager.getPackageArchiveInfo` (`GET_PERMISSIONS` on API < 33 and `PackageInfoFlags` on API 33+) when standard ZIP manifest parsing hits encryption errors or `0x0001` flags.
+- **Anti-Analysis Heuristics & Verdict Enforcement (`HeuristicPolicy`, `ScanEngine`, `SplitArchiveScanner`, `AppsUi`):** Added `HeuristicPolicy.assessAntiAnalysis`, `isEncryptionZipException`, and `hasDeceptiveDoubleExtension` (stripping Unicode bidi/invisible characters and matching deceptive `.<ext>.apk` filenames) to score fake-encrypted APKs (`+75` base penalty, `+20` deceptive double extension, `+25` combo penalty) and ensure encrypted `.apk` files always receive a scored threat verdict instead of `NOT_ANALYZED` / `Not scanned`, while keeping existing behavior for regular encrypted non-APK archives. Bumped `ScanCache` policy prefix to `v7` and added `EncryptedApkScanTest`.
+
+## 1.0.2b (2026-12-12)
+
+- **Alert Dialog Button Layout Fix (`MainUiComponents`):** Reserved measured vertical button-bar height on `AlertDialog` `buttonPanel` / `ScrollView` containers in `styleDialog` and applied explicit `91%` display-width dialog sizing to prevent action buttons from clipping or collapsing.
+
 ## 1.0.1b (2026-12-11)
 
 - **Faster AI Model Loading & 30 s Screen-Off Offload:** Added `"ort"` to `androidResources.noCompress` in `app/build.gradle.kts` for uncompressed APK mapping via `AiPhishingStore.openMappedBundledAsset` and direct `ByteBuffer` `OrtSession` creation (`PhishingDomainClassifier`), 3-lane parallel session/feature-table initialization, faster buffered JSON/PSL/brand-prefix initialization (`ModelJsonReader`, `BrandAndLureAnalyzer`, `PslParser`, `DomainFeatureExtractor`), repeat-reload SHA-256/warmup skip once verified on mapped assets, and `30 s` delayed screen-off offload (`ScreenOffOffloadController`, `SCREEN_OFF_OFFLOAD_MS`) triggered via `Quad9VpnService` `ACTION_SCREEN_OFF` and cancelled on `ACTION_SCREEN_ON`. Added `ScreenOffOffloadControllerTest`.
