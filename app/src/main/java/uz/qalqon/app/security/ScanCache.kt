@@ -16,7 +16,7 @@ import java.security.MessageDigest
 object ScanCache {
     private const val ANALYSIS_TTL = 24L * 60 * 60 * 1000
     private const val HASH_TTL = 7L * 24 * 60 * 60 * 1000
-    private const val POLICY_PREFIX = "heuristics14-verified-stores:v7:api30-splits-dexlite"
+    private const val POLICY_PREFIX = "heuristics14-verified-stores:v8:api30-splits-dexlite"
     private fun analysis(c: Context) = c.getSharedPreferences("installed_apk_analysis", Context.MODE_PRIVATE)
     private fun fingerprints(c: Context) = c.getSharedPreferences("installed_apk_sha256", Context.MODE_PRIVATE)
     private fun id(f: File): String = idForText(f.absolutePath)

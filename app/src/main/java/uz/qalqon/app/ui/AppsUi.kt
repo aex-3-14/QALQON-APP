@@ -376,11 +376,12 @@ internal fun MainActivity.localizedReason(reason: String, systemSafe: Boolean = 
         "Бу APK файл текширувдан қочиш учун сохта шифрлаш белгисидан ва алдамчи икки қават кенгайтмадан фойдаланади. Уни ўрнатманг.",
         "Этот APK-файл использует поддельный флаг шифрования и обманчивое двойное расширение, чтобы обойти проверку. Не устанавливайте его.",
         "This APK uses a fake ZIP encryption flag combined with a deceptive double file extension to evade inspection. Do not install it.")
-    reason.startsWith("Anti-analysis:") -> l(
-        "APK faylda tahlildan qochish uchun shifrlash belgisi (0x0001) qo‘yilgan. O‘rnatishdan oldin ehtiyot bo‘ling.",
-        "APK файлда таҳлилдан қочиш учун шифрлаш белгиси (0x0001) қўйилган. Ўрнатишдан олдин эҳтиёт бўлинг.",
-        "В APK установлен флаг шифрования (0x0001), что часто используется для обхода анализа. Будьте осторожны перед установкой.",
-        "This APK sets the ZIP encryption flag (0x0001) to evade static analysis. Review carefully before installing.")
+    reason.startsWith("High-risk: APK sets the ZIP encryption flag") ||
+        reason.startsWith("Anti-analysis:") -> l(
+        "Bu APK fayl tahlildan qochish uchun ZIP shifrlash belgisidan (0x0001) foydalanadi. Uni o‘rnatmang.",
+        "Бу APK файл таҳлилдан қочиш учун ZIP шифрлаш белгисидан (0x0001) фойдаланади. Уни ўрнатманг.",
+        "Этот APK-файл использует флаг шифрования ZIP (0x0001) для обхода анализа. Не устанавливайте его.",
+        "This APK sets the ZIP encryption flag (0x0001) to evade static analysis. Do not install it.")
     reason.startsWith("Deceptive double file extension") -> l(
         "Fayl nomi oddiy hujjat yoki rasm ko‘rinishida niqoblangan (ikki qavat kengaytma).",
         "Файл номи оддий ҳужжат ёки расм кўринишида ниқобланган (икки қават кенгайтма).",

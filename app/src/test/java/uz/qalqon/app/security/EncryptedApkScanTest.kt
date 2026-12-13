@@ -489,10 +489,32 @@ class EncryptedApkScanTest {
             )
             val fakeEncryptedBytes = patchEncryptionBit(cleanZipBytes, patchCd = { true }, patchLfh = { true })
 
+            assertTrue(
+                HeuristicPolicy.assessAntiAnalysis(
+                    encryptionFlagDetected = true,
+                    deceptiveDoubleExtension = false
+                ).isHighRisk
+            )
+
             val normalEncApk = File(dir, "normal_enc.apk").apply { writeBytes(fakeEncryptedBytes) }
             val normalEncRes = ScanEngine.scanDownloadedFileInternal(normalEncApk)
             assertEquals(Verdict.SUSPICIOUS, normalEncRes.verdict)
             assertFalse(SplitArchiveScanner.isNotScannedReason(normalEncRes.primaryReason()))
+            assertTrue(normalEncRes.primaryReason().startsWith("High-risk:"))
+            assertEquals(HeuristicPolicy.REASON_HIGH_RISK_FAKE_ENCRYPTION, normalEncRes.primaryReason())
+            assertEquals(
+                2,
+                ProtectionStatus.rankStoredApk(
+                    StoredApkStore.Entry(
+                        path = normalEncApk.absolutePath,
+                        packageName = normalEncRes.label,
+                        verdict = normalEncRes.verdict,
+                        reason = normalEncRes.primaryReason(),
+                        size = normalEncApk.length(),
+                        modified = normalEncApk.lastModified()
+                    )
+                )
+            )
             assertTrue(normalEncRes.score >= HeuristicPolicy.SCORE_APK_FAKE_ENCRYPTION)
             assertTrue(normalEncRes.reasons.any { it.startsWith("Anti-analysis:") })
 
@@ -538,6 +560,13 @@ class EncryptedApkScanTest {
             assertEquals(Verdict.SUSPICIOUS, streamRes.verdict)
             assertFalse(SplitArchiveScanner.isNotScannedReason(streamRes.primaryReason()))
             assertTrue(streamRes.primaryReason().startsWith("High-risk:"))
+
+            val plainStreamRes = SplitArchiveScanner.scanApkStream(
+                input = fakeEncryptedBytes.inputStream(),
+                label = "wedding_archive.apk"
+            )
+            assertEquals(Verdict.SUSPICIOUS, plainStreamRes.verdict)
+            assertEquals(HeuristicPolicy.REASON_HIGH_RISK_FAKE_ENCRYPTION, plainStreamRes.primaryReason())
 
             // Deceptive double-extension detector cases.
             assertTrue(HeuristicPolicy.hasDeceptiveDoubleExtension("photo.jpeg.apk"))

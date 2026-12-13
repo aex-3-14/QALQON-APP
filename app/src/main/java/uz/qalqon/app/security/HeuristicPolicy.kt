@@ -27,6 +27,8 @@ object HeuristicPolicy {
 
     const val REASON_HIGH_RISK_FAKE_ENC_DOUBLE_EXT =
         "High-risk: APK uses fake ZIP encryption (0x0001) combined with a deceptive double extension. Avoid installing this file."
+    const val REASON_HIGH_RISK_FAKE_ENCRYPTION =
+        "High-risk: APK sets the ZIP encryption flag (0x0001) to evade static analysis. Avoid installing this file."
     const val REASON_FAKE_ENCRYPTION =
         "Anti-analysis: APK sets ZIP encryption flag (0x0001) to evade static inspection (+$SCORE_APK_FAKE_ENCRYPTION heuristic)"
     const val REASON_DECEPTIVE_DOUBLE_EXTENSION =
@@ -95,7 +97,9 @@ object HeuristicPolicy {
             reasons += REASON_FAKE_ENCRYPTION_DOUBLE_EXT_COMBO
         } else if (encryptionFlagDetected) {
             markers += ApkAntiAnalysisMarker.APK_FAKE_ENCRYPTION_ANTI_ANALYSIS
+            isHighRisk = true
             scoreBonus = SCORE_APK_FAKE_ENCRYPTION
+            reasons += REASON_HIGH_RISK_FAKE_ENCRYPTION
             reasons += REASON_FAKE_ENCRYPTION
         } else {
             markers += ApkAntiAnalysisMarker.DECEPTIVE_DOUBLE_EXTENSION
