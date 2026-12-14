@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.6be (2026-12-14) — Beta-Experimental
+
+- **Pinned Own-APK Signature Verification (`ScanEngine`, `OwnApkScanTest`):** Verified downloaded and SAF-selected single APKs claiming `uz.qalqon.security` against QALQON's pinned release signing certificate SHA-256 (`60700213be07130d5e2f11ec24ec5b6412d042724fbfef1266b85888fe4fba30`) via `PackageManager.getPackageArchiveInfo` (`GET_SIGNING_CERTIFICATES` / `GET_SIGNATURES`) rather than comparing against the currently installed app's signature. Malicious `ThreatStore` hash matches and encrypted-archive flags always take precedence, and SAF `content://` scans re-verify the bounded temporary file's SHA-256 before signature verification to prevent provider TOCTOU swaps.
+- **RFC 2308 Cacheable DNS Blocks & Granular VPN Counters (`PacketCodec`, `Quad9VpnService`, `PacketCodecSecurityTest`):** Appended a 60-second RFC 2308 authority `SOA` record to `PacketCodec.nxdomain` responses (within the 1,400-byte UDP cap), converted Quad9-blocked replies to cacheable `NXDOMAIN` answers, and split VPN DNS diagnostic counters into per-reason local-policy (`aiBlocked`, `cnameBlocked`, `allowlistDenied`, `sessionBlocked`) and upstream (`quad9Blocked`, `upstreamError`, `upstreamBackoff`, `busy`) metrics.
+- **DoT Pool Cold/Stale Handshake Coalescing (`Quad9Tls`, `Quad9TlsTest`):** Updated `Quad9TlsPool` to coalesce concurrent DNS queries during cold-start and stale-socket TLS handshakes before expanding the pool, required at least one completed exchange for `hasLiveConnection()`, and released slot reservations cleanly on failed client creation.
+- **AI Model Idle Offload Timeout (`AiPhishingStore`):** Increased `DEFAULT_IDLE_OFFLOAD_MS` from `180 s` to `360 s` to reduce reload churn during active browsing while preserving the `30 s` screen-off offload.
+
 ## 1.0.5be (2026-12-13) — Beta-Experimental
 
 - Added Firefox Compose address-bar detection, alternative browser toolbar IDs and a recheck for delayed Quad9 blocks.

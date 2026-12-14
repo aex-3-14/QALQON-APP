@@ -98,8 +98,23 @@ class PacketCodecSecurityTest {
             assertTrue("RA flag must be set", (flags and 0x0080) != 0)
             assertEquals("ARCOUNT must be 0", 0, ((reply[10].toInt() and 0xff) shl 8) or (reply[11].toInt() and 0xff))
             assertEquals("example.com", PacketCodec.domain(reply))
-            assertEquals(q.size - 11, reply.size)
+            assertTrue(reply.copyOfRange(12, q.size - 11).contentEquals(q.copyOfRange(12, q.size - 11)))
         }
+        assertEquals(q.size - 11, sf.size)
+        assertEquals(0, sf[9].toInt())
+        assertEquals(1, nx[9].toInt())
+        val soa = java.nio.ByteBuffer.wrap(nx).apply { position(q.size - 11) }
+        assertEquals(0xc00c, soa.short.toInt() and 0xffff)
+        assertEquals(6, soa.short.toInt())
+        assertEquals(1, soa.short.toInt())
+        assertEquals(60, soa.int)
+        assertEquals(22, soa.short.toInt())
+        assertEquals(22, soa.remaining())
+        assertEquals(0, soa.short.toInt())
+        soa.position(soa.position() + 16)
+        assertEquals(60, soa.int)
+        assertFalse(PacketCodec.isQuad9BlockedResponse(nx))
+        assertEquals(12, PacketCodec.nxdomain(ByteArray(12)).size)
     }
 
     @Test

@@ -1,6 +1,7 @@
 package uz.qalqon.app.vpn
 
 import java.net.InetAddress
+import java.nio.ByteBuffer
 
 /** DNS-only IPv4/IPv6 UDP TUN codec. No generic traffic forwarding. */
 object PacketCodec {
@@ -128,13 +129,26 @@ object PacketCodec {
         put16(r, 6, 0); put16(r, 8, 0); put16(r, 10, 0)
         return r
     }
-    /** NXDOMAIN denies a browser-only question without disclosing the domain upstream. */
+    // RFC 2308 negative caching uses the smaller of the SOA TTL and MINIMUM.
+    private const val BLOCK_TTL_SECONDS = 60
+    private val blockSoa = ByteBuffer.allocate(34).apply {
+        putShort(0xc00c.toShort()) // Owner points to the original question name.
+        putShort(6) // SOA
+        putShort(1) // IN
+        putInt(BLOCK_TTL_SECONDS)
+        putShort(22) // RDLENGTH
+        put(0).put(0) // Root MNAME and RNAME
+        putInt(1).putInt(60).putInt(60).putInt(3600) // Serial, refresh, retry, expire
+        putInt(BLOCK_TTL_SECONDS)
+    }.array()
+
+    /** Return a cacheable NXDOMAIN for a blocked question. */
     fun nxdomain(query: ByteArray): ByteArray {
         val result = servfail(query)
-        if (result.size >= 12) {
-            result[3] = ((result[3].toInt() and 0xf0) or 3).toByte()
-        }
-        return result
+        result[3] = ((result[3].toInt() and 0xf0) or 3).toByte()
+        if (result.size == 12 || result.size + blockSoa.size > 1400) return result
+        put16(result, 8, 1) // NSCOUNT
+        return result + blockSoa
     }
     /** TC=1 truncated reply when a valid upstream DoT/DoH answer exceeds UDP TUN MTU. */
     fun truncated(query: ByteArray): ByteArray {

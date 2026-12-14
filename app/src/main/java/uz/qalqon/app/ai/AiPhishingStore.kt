@@ -73,7 +73,7 @@ object AiPhishingStore {
     enum class Status { LOADING, READY, UNAVAILABLE }
 
     const val ASSET_DIR = "ai_model"
-    const val DEFAULT_IDLE_OFFLOAD_MS = 180_000L
+    const val DEFAULT_IDLE_OFFLOAD_MS = 360_000L
     const val SCREEN_OFF_OFFLOAD_MS = 30_000L
 
     private val gate = Any()

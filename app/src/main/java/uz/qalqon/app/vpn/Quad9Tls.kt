@@ -243,7 +243,12 @@ internal class Quad9Tls(
 
     fun hasLiveConnection(): Boolean = synchronized(lock) {
         val c = connection
-        c != null && c.isAlive() && c.sent < 1000 && nanoTime() - c.lastUsed <= sharedIdleTtlNs.get()
+        c != null && c.isAlive() && c.sent in 1 until 1000 && nanoTime() - c.lastUsed <= sharedIdleTtlNs.get()
+    }
+
+    fun idleForAtLeast(ms: Long): Boolean = synchronized(lock) {
+        val c = connection ?: return false
+        nanoTime() - c.lastUsed >= TimeUnit.MILLISECONDS.toNanos(ms)
     }
 
     fun isPreferringHttps(): Boolean = synchronized(lock) { preferHttps }
@@ -280,9 +285,8 @@ internal class Quad9Tls(
 
 /**
  * Coalesced, bounded pool of [Quad9Tls] streams.
- * Prevents parallel cold-start TLS handshake bursts by allowing a brief coalesce window
- * for an in-flight stream to finish and return to the pool before opening a second stream,
- * while strictly capping total concurrent streams at [maxTotal].
+ * After a pause, let one request establish or validate the stream before expanding
+ * the pool. Sustained demand can still use up to [maxTotal] streams.
  */
 internal class Quad9TlsPool(
     private val maxTotal: Int = 2,
@@ -296,6 +300,7 @@ internal class Quad9TlsPool(
     private val idle = ArrayDeque<Quad9Tls>()
     private val all = LinkedHashSet<Quad9Tls>()
     private var inFlight = 0
+    private var warmingUp = false
     private var closed = false
 
     fun adopt(client: Quad9Tls): Boolean {
@@ -317,7 +322,7 @@ internal class Quad9TlsPool(
 
     fun acquire(): Quad9Tls? {
         val startMs = System.nanoTime() / 1_000_000L
-        val coalesceDeadline = startMs + connectCoalesceWaitMs
+        var coalesceDeadline = startMs + connectCoalesceWaitMs
         val hardDeadline = startMs + maxAcquireWaitMs
         val toClose = ArrayList<Quad9Tls>()
         var chosen: Quad9Tls? = null
@@ -334,30 +339,40 @@ internal class Quad9TlsPool(
                     if (closed || Thread.currentThread().isInterrupted) {
                         break
                     }
-                    if (idle.isNotEmpty()) {
-                        chosen = idle.removeFirst()
+                    if (!warmingUp && idle.isNotEmpty()) {
+                        val client = idle.removeFirst()
+                        warmingUp = inFlight == 0 && client.idleForAtLeast(connectCoalesceWaitMs)
+                        chosen = client
                         inFlight++
                         break
                     }
                     if (inFlight == 0) {
+                        warmingUp = true
                         inFlight++
                         shouldCreate = true
                         break
                     }
                     val nowMs = System.nanoTime() / 1_000_000L
-                    if (inFlight < maxTotal) {
+                    val remHard = hardDeadline - nowMs
+                    if (remHard <= 0L) break
+                    if (warmingUp) {
+                        // A handshake plus the first DNS round trip can exceed the normal
+                        // coalesce window. Wait for release, including a stale-socket retry.
+                        available.await(remHard, TimeUnit.MILLISECONDS)
+                        coalesceDeadline = System.nanoTime() / 1_000_000L + connectCoalesceWaitMs
+                    } else if (inFlight < maxTotal) {
                         val remCoalesce = coalesceDeadline - nowMs
                         if (remCoalesce <= 0L) {
+                            if (all.none { it.hasLiveConnection() || it.isPreferringHttps() }) {
+                                available.await(remHard, TimeUnit.MILLISECONDS)
+                                continue
+                            }
                             inFlight++
                             shouldCreate = true
                             break
                         }
-                        available.await(remCoalesce, TimeUnit.MILLISECONDS)
+                        available.await(minOf(remCoalesce, remHard), TimeUnit.MILLISECONDS)
                     } else {
-                        val remHard = hardDeadline - nowMs
-                        if (remHard <= 0L) {
-                            break
-                        }
                         available.await(remHard, TimeUnit.MILLISECONDS)
                     }
                 }
@@ -376,18 +391,14 @@ internal class Quad9TlsPool(
         val created = try {
             createClient()
         } catch (t: Throwable) {
-            lock.withLock {
-                inFlight = (inFlight - 1).coerceAtLeast(0)
-                available.signalAll()
-            }
+            lock.withLock { releaseSlotLocked() }
             throw t
         }
 
         var discard = false
         lock.withLock {
             if (created == null || closed) {
-                inFlight = (inFlight - 1).coerceAtLeast(0)
-                available.signalAll()
+                releaseSlotLocked()
                 discard = true
             } else {
                 all.add(created)
@@ -400,6 +411,12 @@ internal class Quad9TlsPool(
         return created
     }
 
+    private fun releaseSlotLocked() {
+        inFlight = (inFlight - 1).coerceAtLeast(0)
+        if (inFlight == 0) warmingUp = false
+        available.signalAll()
+    }
+
     fun release(client: Quad9Tls) {
         val toClose = ArrayList<Quad9Tls>()
         lock.withLock {
@@ -408,7 +425,6 @@ internal class Quad9TlsPool(
                 all.remove(stale)
                 toClose.add(stale)
             }
-            inFlight = (inFlight - 1).coerceAtLeast(0)
             if (!closed && !client.isClosed() &&
                 (client.hasLiveConnection() || client.isPreferringHttps()) &&
                 idle.size < maxIdle
@@ -418,7 +434,7 @@ internal class Quad9TlsPool(
                 all.remove(client)
                 toClose.add(client)
             }
-            available.signalAll()
+            releaseSlotLocked()
         }
         toClose.forEach { runCatching { it.close() } }
     }
@@ -460,6 +476,7 @@ internal class Quad9TlsPool(
             all.clear()
             idle.clear()
             inFlight = 0
+            warmingUp = false
             available.signalAll()
         }
         toClose.forEach { runCatching { it.close() } }

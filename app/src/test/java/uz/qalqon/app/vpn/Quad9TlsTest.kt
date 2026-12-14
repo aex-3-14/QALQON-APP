@@ -297,6 +297,80 @@ class Quad9TlsTest {
     }
 
     @Test
+    fun concurrentQueryWaitsThroughSlowColdAndStaleHandshakes() {
+        for (stale in listOf(false, true)) {
+            val now = AtomicLong(1_000_000_000L)
+            val opened = AtomicInteger()
+            val pool = Quad9TlsPool(connectCoalesceWaitMs = 20, maxAcquireWaitMs = 2_000) {
+                Quad9Tls(
+                    openSocket = {
+                        val first = opened.incrementAndGet() == 1
+                        TestSocket(if (stale && first) framed else framed + framed)
+                    },
+                    authenticate = { it },
+                    requestDoh = { error("Unexpected fallback") },
+                    log = { _, _, _ -> },
+                    nanoTime = now::get
+                )
+            }
+            try {
+                if (stale) {
+                    val old = requireNotNull(pool.acquire())
+                    assertArrayEquals(answer, old.request(query))
+                    pool.release(old)
+                    now.addAndGet(10_000_000_000L)
+                }
+                val first = requireNotNull(pool.acquire())
+                val waiting = CountDownLatch(1)
+                val second = FutureTask {
+                    waiting.countDown()
+                    pool.acquire()
+                }
+                Thread(second).apply { isDaemon = true; start() }
+                assertTrue(waiting.await(1, TimeUnit.SECONDS))
+                // Hold the first lease past the normal expansion deadline.
+                Thread.sleep(100)
+                assertTrue(!second.isDone)
+                assertArrayEquals(answer, first.request(query))
+                pool.release(first)
+                val reused = requireNotNull(second.get(1, TimeUnit.SECONDS))
+                assertTrue(reused === first)
+                assertArrayEquals(answer, reused.request(query))
+                pool.release(reused)
+                assertEquals(if (stale) 2 else 1, opened.get())
+            } finally {
+                pool.closeAll()
+            }
+        }
+    }
+
+    @Test
+    fun warmPoolCanStillExpandAndFailedCreationReleasesReservation() {
+        val attempts = AtomicInteger()
+        val pool = Quad9TlsPool(connectCoalesceWaitMs = 20, maxAcquireWaitMs = 500) {
+            if (attempts.incrementAndGet() == 1) null else Quad9Tls(
+                openSocket = { TestSocket(framed) },
+                authenticate = { it },
+                requestDoh = { error("Unexpected fallback") },
+                log = { _, _, _ -> },
+                nanoTime = { 1_000_000_000L }
+            )
+        }
+        try {
+            assertNull(pool.acquire())
+            val first = requireNotNull(pool.acquire())
+            assertArrayEquals(answer, first.request(query))
+            pool.release(first)
+            assertTrue(first === pool.acquire())
+            val second = requireNotNull(pool.acquire())
+            assertTrue(second !== first)
+            assertEquals(2, pool.totalCount())
+        } finally {
+            pool.closeAll()
+        }
+    }
+
+    @Test
     fun tlsPoolAdoptsPreflightCoalescesConcurrentBurstsAndUnblocksOnClose() {
         val opened = AtomicInteger()
         val created = mutableListOf<Quad9Tls>()

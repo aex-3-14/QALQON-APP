@@ -115,9 +115,14 @@ class Quad9VpnService : VpnService() {
     private val lastErrorEvent = AtomicLong(0L)
     private val consecutiveFailures = AtomicInteger(0)
     private val dnsObserved = AtomicLong(0L)
-    private val dnsDenied = AtomicLong(0L)
+    private val dnsAllowlistDenied = AtomicLong(0L)
+    private val dnsSessionBlocked = AtomicLong(0L)
     private val dnsBlockedAi = AtomicLong(0L)
     private val dnsBlockedCname = AtomicLong(0L)
+    private val dnsQuad9Blocked = AtomicLong(0L)
+    private val dnsUpstreamError = AtomicLong(0L)
+    private val dnsUpstreamBackoff = AtomicLong(0L)
+    private val dnsBusy = AtomicLong(0L)
     private val dnsPermitted = AtomicLong(0L)
     private val dnsUnattributed = AtomicLong(0L)
     private val dnsInvalid = AtomicLong(0L)
@@ -196,7 +201,9 @@ class Quad9VpnService : VpnService() {
         sharedDoh = doh
         consecutiveFailures.set(0)
         upstreamBackoffUntil.set(0L)
-        dnsObserved.set(0); dnsDenied.set(0); dnsBlockedAi.set(0); dnsBlockedCname.set(0); dnsPermitted.set(0)
+        dnsObserved.set(0); dnsPermitted.set(0); dnsBlockedAi.set(0); dnsBlockedCname.set(0)
+        dnsAllowlistDenied.set(0); dnsSessionBlocked.set(0); dnsQuad9Blocked.set(0)
+        dnsUpstreamError.set(0); dnsUpstreamBackoff.set(0); dnsBusy.set(0)
         dnsUnattributed.set(0); dnsInvalid.set(0); bypassAttempted.set(0)
         sharedDotIdleTtlNs.set(Quad9Tls.DEFAULT_IDLE_TTL_NS)
         sharedDotLastAdjustNs.set(0L)
@@ -519,7 +526,7 @@ class Quad9VpnService : VpnService() {
     }
 
     private fun recordAllowlistBlock(packet: PacketCodec.Request) {
-        val deniedCount = dnsDenied.incrementAndGet()
+        val deniedCount = dnsAllowlistDenied.incrementAndGet()
         denialLogger.logAllowlistBlock(this, packet, deniedCount)
     }
 
@@ -528,7 +535,6 @@ class Quad9VpnService : VpnService() {
         fromCname: Boolean = false,
         matchedCname: String? = null
     ) {
-        dnsDenied.incrementAndGet()
         val categoryCount = if (fromCname) {
             dnsBlockedCname.incrementAndGet()
         } else {
@@ -558,7 +564,10 @@ class Quad9VpnService : VpnService() {
         val epoch = upstreamEpoch
         val ready = System.currentTimeMillis() >= upstreamBackoffUntil.get()
         val rawAnswer = if (!ready) null else runCatching {
-            val client = pool.acquire() ?: return
+            val client = pool.acquire() ?: run {
+                if (alive && tun === descriptor) dnsBusy.incrementAndGet()
+                return
+            }
             try {
                 client.request(packet.request)
             } finally {
@@ -589,7 +598,9 @@ class Quad9VpnService : VpnService() {
             else -> PacketCodec.stripAdditional(rawAnswer, 1400)
         }
         val oversized = rawAnswer != null && fittedAnswer == null
+        val quad9Blocked = fittedAnswer != null && PacketCodec.isQuad9BlockedResponse(fittedAnswer)
         val dns = when {
+            quad9Blocked -> PacketCodec.nxdomain(packet.request)
             fittedAnswer != null -> fittedAnswer
             oversized -> PacketCodec.truncated(packet.request)
             else -> PacketCodec.servfail(packet.request)
@@ -597,7 +608,7 @@ class Quad9VpnService : VpnService() {
         val code = PacketCodec.rcode(dns)
         if (rawAnswer != null) {
             if (fittedAnswer != null) {
-                if (PacketCodec.isQuad9BlockedResponse(fittedAnswer)) {
+                if (quad9Blocked) {
                     PacketCodec.domain(packet.request)?.let(DomainSessionPolicy::recordQuad9Block)
                 }
                 val effectiveMessengerPackages = if (
@@ -648,6 +659,11 @@ class Quad9VpnService : VpnService() {
             }
         }
         if (!alive || tun !== descriptor) return
+        when {
+            quad9Blocked -> dnsQuad9Blocked.incrementAndGet()
+            !ready -> dnsUpstreamBackoff.incrementAndGet()
+            code == 2 || code == 5 -> dnsUpstreamError.incrementAndGet()
+        }
         dnsPermitted.incrementAndGet()
         val reply = PacketCodec.reply(packet, dns)
         if (alive && tun === descriptor) synchronized(sendLock) {
@@ -700,6 +716,9 @@ class Quad9VpnService : VpnService() {
             systemDnsCache.put(packet.request, fittedAnswer)
         }
         if (!alive || tun !== descriptor) return
+        when (PacketCodec.rcode(dns)) {
+            2, 5 -> dnsUpstreamError.incrementAndGet()
+        }
         dnsPermitted.incrementAndGet()
         val reply = PacketCodec.reply(packet, dns)
         if (alive && tun === descriptor) synchronized(sendLock) {
@@ -867,7 +886,7 @@ class Quad9VpnService : VpnService() {
                 when (decision) {
                     BrowserDnsPolicy.Decision.BLOCKED -> recordAllowlistBlock(packet)
                     BrowserDnsPolicy.Decision.BLOCKED_AI -> recordAiBlock(packet)
-                    BrowserDnsPolicy.Decision.BLOCKED_SESSION -> dnsDenied.incrementAndGet()
+                    BrowserDnsPolicy.Decision.BLOCKED_SESSION -> dnsSessionBlocked.incrementAndGet()
                     BrowserDnsPolicy.Decision.INVALID -> dnsInvalid.incrementAndGet()
                     else -> Unit
                 }
@@ -913,7 +932,7 @@ class Quad9VpnService : VpnService() {
                                 return@execute
                             }
                             BrowserDnsPolicy.Decision.BLOCKED_SESSION -> {
-                                dnsDenied.incrementAndGet()
+                                dnsSessionBlocked.incrementAndGet()
                                 val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
                                 if (alive && tun === descriptor) synchronized(sendLock) {
                                     if (tun === descriptor) runCatching { output.write(denied) }
@@ -945,6 +964,7 @@ class Quad9VpnService : VpnService() {
                 } } catch (_: RejectedExecutionException) {
                     // Bounded queue overloaded: immediate SERVFAIL avoids indefinitely
                     // waiting with a swallowed packet. Security policy is not bypassed.
+                    if (alive && tun === descriptor) dnsBusy.incrementAndGet()
                     val reply = PacketCodec.reply(packet, PacketCodec.servfail(packet.request))
                     if (alive && tun === descriptor) synchronized(sendLock) {
                         if (tun === descriptor) runCatching { output.write(reply) }
@@ -975,15 +995,25 @@ class Quad9VpnService : VpnService() {
         }
     }
 
+    // "denied" counts local policy decisions. Upstream outcomes describe locally allowed queries.
+    private fun dnsStats(): String {
+        val ai = dnsBlockedAi.get()
+        val cname = dnsBlockedCname.get()
+        val allowlist = dnsAllowlistDenied.get()
+        val session = dnsSessionBlocked.get()
+        return "intercepted=${dnsObserved.get()} allowed=${dnsPermitted.get()} " +
+            "denied=${ai + cname + allowlist + session} aiBlocked=$ai cnameBlocked=$cname " +
+            "allowlistDenied=$allowlist sessionBlocked=$session quad9Blocked=${dnsQuad9Blocked.get()} " +
+            "upstreamError=${dnsUpstreamError.get()} upstreamBackoff=${dnsUpstreamBackoff.get()} busy=${dnsBusy.get()} " +
+            "unknownOwner=${dnsUnattributed.get()} invalidQuestion=${dnsInvalid.get()} " +
+            "dedicatedResolverBypass=${bypassAttempted.get()}"
+    }
+
     private fun maybeLogStats() {
         val now = System.currentTimeMillis()
         val previous = lastStatsAt.get()
         if (now - previous < 120_000L || !lastStatsAt.compareAndSet(previous, now)) return
-        DebugLog.info(this, "DNSPolicy", "2-minute cumulative counters: intercepted=${dnsObserved.get()} " +
-            "allowed=${dnsPermitted.get()} denied=${dnsDenied.get()} aiBlocked=${dnsBlockedAi.get()} " +
-            "cnameBlocked=${dnsBlockedCname.get()} unknownOwner=${dnsUnattributed.get()} invalidQuestion=${dnsInvalid.get()} " +
-            "dedicatedResolverBypass=${bypassAttempted.get()} " +
-            "advanced=$advancedActive")
+        DebugLog.info(this, "DNSPolicy", "2-minute cumulative counters: ${dnsStats()} advanced=$advancedActive")
     }
 
     private fun notification(): Notification {
@@ -1172,10 +1202,7 @@ class Quad9VpnService : VpnService() {
     @Synchronized private fun shutdownTunnel(keepForeground: Boolean = false) {
         if (workers.isShutdown && sharedDoh == null && !foreground) return
         if (alive || starting) DebugLog.info(this, "VPN", "Tunnel shutdown requested")
-        if (alive) DebugLog.info(this, "DNSPolicy", "Final counters: intercepted=${dnsObserved.get()} " +
-            "allowed=${dnsPermitted.get()} denied=${dnsDenied.get()} aiBlocked=${dnsBlockedAi.get()} " +
-            "cnameBlocked=${dnsBlockedCname.get()} unknownOwner=${dnsUnattributed.get()} invalidQuestion=${dnsInvalid.get()} " +
-            "dedicatedResolverBypass=${bypassAttempted.get()}")
+        if (alive) DebugLog.info(this, "DNSPolicy", "Final counters: ${dnsStats()}")
         runCatching { unregisterScreenOffReceiver() }
         runCatching { unregisterPrivateDnsMonitors() }
         generation.incrementAndGet() // Invalidates previous preflight and packet readers.

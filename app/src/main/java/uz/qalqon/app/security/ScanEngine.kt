@@ -55,7 +55,7 @@ object ScanEngine {
     private fun hash(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
 
     /** Storage Access Framework (SAF) gives only the file the user explicitly selected.
-     *  Reads directly from the content stream without copying to cacheDir. */
+     *  Stream by default. Android needs a path for signer checks and encrypted APK fallback. */
     fun scanUri(c: Context, uri: Uri): ScanResult {
         var displayName = "Selected APK"
         var reportedSize = -1L
@@ -134,7 +134,20 @@ object ScanEngine {
                     }
                 }
             }
-            streamOutcome.result
+            val result = streamOutcome.result
+            if (!streamOutcome.hitEncryption && result.label == OFFICIAL_PACKAGE_NAME &&
+                result.sha256 != null && result.verdict != Verdict.MALICIOUS) {
+                val copy = copyUriToTempApkBounded(c, uri, maxStreamBytes) ?: return result
+                try {
+                    // A provider can return different bytes when reopened.
+                    if (sha256(copy) == result.sha256 && isOwnApk(c, copy)) {
+                        return ownApkResult(OFFICIAL_PACKAGE_NAME, result.sha256)
+                    }
+                } finally {
+                    runCatching { copy.delete() }
+                }
+            }
+            result
         } catch (_: Exception) {
             SplitArchiveScanner.notScannedResult(displayName, "file could not be read")
         }
@@ -292,6 +305,44 @@ object ScanEngine {
         return files
     }
 
+    internal const val OFFICIAL_PACKAGE_NAME = "uz.qalqon.security"
+    internal val OFFICIAL_SIGNING_CERT_SHA256 = listOf(
+        "60700213be07130d5e2f11ec24ec5b6412d042724fbfef1266b85888fe4fba30"
+    )
+
+    internal fun matchesOwnSigningIdentity(
+        expectedPackage: String,
+        expectedCertSha256: List<String>,
+        archivePackage: String?,
+        archiveCerts: List<ByteArray>
+    ): Boolean {
+        if (archivePackage != expectedPackage || expectedCertSha256.isEmpty() ||
+            archiveCerts.size != expectedCertSha256.size || archiveCerts.any { it.isEmpty() }) return false
+        val expected = expectedCertSha256.map { it.trim().lowercase(Locale.ROOT) }
+        if (expected.any { it.isEmpty() }) return false
+        val digest = MessageDigest.getInstance("SHA-256")
+        val actual = archiveCerts.map { hash(digest.digest(it)) }.sorted()
+        return actual == expected.sorted()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isOwnApk(c: Context, file: File): Boolean = runCatching {
+        val pm = c.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+            else PackageManager.GET_SIGNATURES
+        val archive = pm.getPackageArchiveInfo(file.absolutePath, flags) ?: return false
+        if (archive.packageName != OFFICIAL_PACKAGE_NAME) return false
+        val signers = if (Build.VERSION.SDK_INT >= 28) archive.signingInfo?.apkContentsSigners
+            else archive.signatures
+        val archiveCerts = signers.orEmpty().map { it.toByteArray() }
+        matchesOwnSigningIdentity(OFFICIAL_PACKAGE_NAME, OFFICIAL_SIGNING_CERT_SHA256, archive.packageName, archiveCerts)
+    }.getOrDefault(false)
+
+    private fun ownApkResult(pkg: String, sha: String) = ScanResult(
+        pkg, sha, Verdict.CLEAN, listOf("QALQON package and signing certificate verified"),
+        coverage = ScanCoverage.FULL
+    )
+
     @Suppress("DEPRECATION")
     internal fun archiveManifestInfo(c: Context, file: File): ApkManifestInfo? {
         val pkg = runCatching {
@@ -429,6 +480,7 @@ object ScanEngine {
         manifestProvider: (File) -> ApkManifestInfo? = { null },
         fallbackManifestProvider: () -> ApkManifestInfo? = { null },
         encryptedManifestProvider: (File) -> ApkManifestInfo? = { null },
+        verifyOwnApk: (File, String) -> Boolean = { _, _ -> false },
         unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult = { pkgName, sha, cov ->
             unverifiedStoreFallbackForManifest(pkgName, sha, cov, fallbackManifestProvider())
         }
@@ -514,6 +566,12 @@ object ScanEngine {
         } catch (t: Throwable) {
             if (HeuristicPolicy.isEncryptionZipException(t)) encryptionFlagDetected = true
             null
+        }
+        val packageName = manifest?.packageName
+        if (apkFiles.size == 1 && !encryptionFlagDetected && packageName != null &&
+            primarySha != null && verifyOwnApk(baseFile, packageName)) {
+            return PackageApkScanDetail(ownApkResult(packageName, primarySha),
+                inspected = true, skippedFiles = 0, apkHashes = hashes)
         }
         fun resolveEncryptedManifestIfNeeded() {
             if (manifest == null && encryptionFlagDetected) {
@@ -1333,6 +1391,7 @@ object ScanEngine {
             cancel = cancel,
             matchHash = { sha -> ThreatStore.match(c, sha) },
             manifestProvider = { f -> archiveManifestInfo(c, f) ?: readManifestFromApkFile(f) },
+            verifyOwnApk = { f, pkg -> pkg == OFFICIAL_PACKAGE_NAME && isOwnApk(c, f) },
             encryptedManifestProvider = { f -> ApkManifestFallback.extract(c.packageManager, f) }
         )
     }
@@ -1348,6 +1407,7 @@ object ScanEngine {
         hashFile: (File) -> String? = ::sha256,
         matchHash: (String) -> ThreatStore.MatchSource = { ThreatStore.MatchSource.NONE },
         manifestProvider: (File) -> ApkManifestInfo? = ::readManifestFromApkFile,
+        verifyOwnApk: (File, String) -> Boolean = { _, _ -> false },
         encryptedManifestProvider: (File) -> ApkManifestInfo? = { null }
     ): ScanResult {
         val kind = SplitArchiveScanner.classifyFileName(file.name)
@@ -1419,6 +1479,7 @@ object ScanEngine {
             hashFile = hashFile,
             matchHash = matchHash,
             manifestProvider = manifestProvider,
+            verifyOwnApk = verifyOwnApk,
             encryptedManifestProvider = encryptedManifestProvider
         ).result
     }
