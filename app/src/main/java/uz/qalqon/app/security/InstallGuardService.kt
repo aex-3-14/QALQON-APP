@@ -51,138 +51,6 @@ class InstallGuardService : AccessibilityService() {
         private const val RECHECK_DELAY_MS = 400L
         internal const val MAX_RECHECK_ATTEMPTS = 3
         internal const val UNDEFINED_WINDOW_ID = -1
-
-        internal enum class WindowSourceDecision {
-            USE_ACTIVE_WINDOW,
-            FALLBACK_TO_EVENT_SOURCE,
-            ABORT_PLAY_PROTECT,
-            IGNORE
-        }
-
-        /**
-         * Chooses which window root to inspect when an Accessibility event arrives.
-         * If [activeWindowPkg] belongs to a non-installer package (for example a 1x1 overlay
-         * or the unfocused pane in split-screen), falls back to [eventSourcePkg]'s window
-         * when the event originates from a verified installer.
-         */
-        internal fun resolveWindowSource(
-            eventSourcePkg: String,
-            activeWindowPkg: String?,
-            isVerifiedInstaller: (String) -> Boolean
-        ): WindowSourceDecision {
-            if (activeWindowPkg != null) {
-                if (InstallerScreenPolicy.isPlayProtectPackage(activeWindowPkg)) {
-                    return WindowSourceDecision.ABORT_PLAY_PROTECT
-                }
-                if (activeWindowPkg.isNotEmpty() && isVerifiedInstaller(activeWindowPkg)) {
-                    return WindowSourceDecision.USE_ACTIVE_WINDOW
-                }
-            }
-            return if (eventSourcePkg.isNotEmpty() && isVerifiedInstaller(eventSourcePkg)) {
-                WindowSourceDecision.FALLBACK_TO_EVENT_SOURCE
-            } else {
-                WindowSourceDecision.IGNORE
-            }
-        }
-
-        /** Pure, testable recursive collector for installer UI trees. */
-        internal fun <T> collectNodeTree(
-            node: T,
-            out: StringBuilder,
-            systemOut: StringBuilder,
-            buttons: MutableList<String>,
-            viewIds: MutableList<String>,
-            buttonViewIds: MutableList<String>,
-            state: IntArray,
-            insideButton: Boolean,
-            insideUntrustedLabel: Boolean,
-            isPasswordOf: (T) -> Boolean,
-            childCountOf: (T) -> Int,
-            isVisibleToUserOf: (T) -> Boolean,
-            viewIdOf: (T) -> String?,
-            classNameOf: (T) -> String?,
-            isClickableOf: (T) -> Boolean,
-            textOf: (T) -> CharSequence?,
-            contentDescriptionOf: (T) -> CharSequence?,
-            childAt: (T, Int) -> T?,
-            recycle: (T) -> Unit
-        ) {
-            if (state[0] > 10 || state[1] > 120) return
-            if (isPasswordOf(node)) return
-            val rawChildCount = childCountOf(node)
-            val childCount = minOf(rawChildCount, 20)
-            if (childCount == 0 && !isVisibleToUserOf(node)) return
-            val viewId = viewIdOf(node)?.trim().orEmpty()
-            if (viewId.isNotEmpty() && viewIds.size < 64) {
-                viewIds.add(viewId)
-            }
-            val isUntrustedLabel = insideUntrustedLabel || InstallerScreenPolicy.isUntrustedAppLabelViewId(viewId)
-            val isButton = insideButton || (!isUntrustedLabel && run {
-                val cls = classNameOf(node).orEmpty()
-                cls.endsWith("Button") ||
-                    cls.endsWith("ImageButton") ||
-                    InstallerScreenPolicy.isActionButtonViewId(viewId) ||
-                    (isClickableOf(node) && rawChildCount <= 2)
-            })
-            if (isButton && !isUntrustedLabel && viewId.isNotEmpty() && buttonViewIds.size < 24 && !buttonViewIds.contains(viewId)) {
-                buttonViewIds.add(viewId)
-            }
-            val text = textOf(node)
-            if (!text.isNullOrEmpty()) {
-                val chunk = text.toString().take(150).lowercase(Locale.ROOT)
-                if (out.isNotEmpty()) out.append(' ')
-                out.append(chunk)
-                if (!isUntrustedLabel) {
-                    if (systemOut.isNotEmpty()) systemOut.append(' ')
-                    systemOut.append(chunk)
-                }
-                if (isButton && !isUntrustedLabel && buttons.size < 24) buttons.add(chunk)
-                state[1]++
-            }
-            val desc = contentDescriptionOf(node)
-            if (!desc.isNullOrEmpty()) {
-                val chunk = desc.toString().take(150).lowercase(Locale.ROOT)
-                if (out.isNotEmpty()) out.append(' ')
-                out.append(chunk)
-                if (!isUntrustedLabel) {
-                    if (systemOut.isNotEmpty()) systemOut.append(' ')
-                    systemOut.append(chunk)
-                }
-                if (isButton && !isUntrustedLabel && buttons.size < 24) buttons.add(chunk)
-                state[1]++
-            }
-            if (childCount == 0) return
-            state[0]++
-            for (i in 0 until childCount) {
-                val child = childAt(node, i) ?: continue
-                try {
-                    collectNodeTree(
-                        node = child,
-                        out = out,
-                        systemOut = systemOut,
-                        buttons = buttons,
-                        viewIds = viewIds,
-                        buttonViewIds = buttonViewIds,
-                        state = state,
-                        insideButton = isButton,
-                        insideUntrustedLabel = isUntrustedLabel,
-                        isPasswordOf = isPasswordOf,
-                        childCountOf = childCountOf,
-                        isVisibleToUserOf = isVisibleToUserOf,
-                        viewIdOf = viewIdOf,
-                        classNameOf = classNameOf,
-                        isClickableOf = isClickableOf,
-                        textOf = textOf,
-                        contentDescriptionOf = contentDescriptionOf,
-                        childAt = childAt,
-                        recycle = recycle
-                    )
-                } finally {
-                    recycle(child)
-                }
-            }
-            state[0]--
-        }
     }
 
     internal class DismissTracker(
@@ -638,7 +506,7 @@ class InstallGuardService : AccessibilityService() {
         leaveFallbackRunnable = null
     }
 
-    private fun resetBrowserGuardState(clearDismissedHosts: Boolean = true) {
+    private fun resetBrowserGuardState(clearDismissedHosts: Boolean = false) {
         browserEvalSeq.incrementAndGet()
         browserContentThrottle.reset()
         cancelPendingBrowserEval()
@@ -873,20 +741,6 @@ class InstallGuardService : AccessibilityService() {
 
     private fun findRootFromEvent(event: AccessibilityEvent): AccessibilityNodeInfo? {
         var current = event.source ?: return null
-        val windowRoot = runCatching {
-            val win = current.window ?: return@runCatching null
-            try {
-                win.root
-            } finally {
-                @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 34) win.recycle()
-            }
-        }.getOrNull()
-        if (windowRoot != null) {
-            @Suppress("DEPRECATION")
-            if (Build.VERSION.SDK_INT < 34) current.recycle()
-            return windowRoot
-        }
         var hops = 0
         while (hops++ < 24) {
             val parent = current.parent ?: return current
@@ -989,7 +843,7 @@ class InstallGuardService : AccessibilityService() {
         // Fast-path reject non-installer packages before touching preferences or Binder IPC.
         if (!isVerifiedSystemInstaller(sourcePkg)) {
             if (sourcePkg != packageName &&
-                (browserNotice.isShowing() || lastBrowserHost.isNotEmpty() || leaveFallbackRunnable != null || leaveSuppressor.hasAny())
+                (browserNotice.isShowing() || lastBrowserHost.isNotEmpty() || leaveFallbackRunnable != null)
             ) {
                 val activePkg = currentActivePackageName()
                 if (BrowserUrlPolicy.shouldResetOnOtherPackage(sourcePkg, activePkg, packageName, cachedInstalledBrowsers)) {
@@ -1023,36 +877,8 @@ class InstallGuardService : AccessibilityService() {
         ) return
 
         val activeRoot = rootInActiveWindow
-        val activePkg = activeRoot?.packageName?.toString()
-        val windowDecision = resolveWindowSource(sourcePkg, activePkg) { isVerifiedSystemInstaller(it) }
-        val fromActiveWindow = windowDecision == WindowSourceDecision.USE_ACTIVE_WINDOW
-        val window: AccessibilityNodeInfo = when (windowDecision) {
-            WindowSourceDecision.USE_ACTIVE_WINDOW -> activeRoot ?: return
-            WindowSourceDecision.ABORT_PLAY_PROTECT -> {
-                @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 34) activeRoot?.recycle()
-                hideNoticeSilently()
-                cancelPendingRecheck()
-                return
-            }
-            WindowSourceDecision.IGNORE -> {
-                @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 34) activeRoot?.recycle()
-                return
-            }
-            WindowSourceDecision.FALLBACK_TO_EVENT_SOURCE -> {
-                val fallback = findRootFromEvent(source)
-                if (fallback == null && !activePkg.isNullOrEmpty() && activePkg != packageName) {
-                    dismissTracker.onNonInstallerActive()
-                    cancelInFlightScopeRestore()
-                    cancelPendingRecheck()
-                    applyAccessibilityScope()
-                }
-                @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 34) activeRoot?.recycle()
-                fallback ?: return
-            }
-        }
+        val fromActiveWindow = activeRoot != null
+        val window = activeRoot ?: findRootFromEvent(source) ?: return
         try {
             assessAndHandleWindow(
                 window = window,
@@ -1185,6 +1011,13 @@ class InstallGuardService : AccessibilityService() {
         applyAccessibilityScope()
     }
 
+    private fun isActionButtonNode(node: AccessibilityNodeInfo, viewId: String): Boolean {
+        val cls = node.className?.toString().orEmpty()
+        if (cls.endsWith("Button") || cls.endsWith("ImageButton")) return true
+        if (InstallerScreenPolicy.isActionButtonViewId(viewId)) return true
+        return node.isClickable && node.childCount <= 2
+    }
+
     /** Collects visible installer text, view IDs, and separates clickable action button controls from untrusted app labels. */
     private fun collect(
         node: AccessibilityNodeInfo,
@@ -1197,30 +1030,54 @@ class InstallGuardService : AccessibilityService() {
         insideButton: Boolean,
         insideUntrustedLabel: Boolean
     ) {
-        collectNodeTree(
-            node = node,
-            out = out,
-            systemOut = systemOut,
-            buttons = buttons,
-            viewIds = viewIds,
-            buttonViewIds = buttonViewIds,
-            state = state,
-            insideButton = insideButton,
-            insideUntrustedLabel = insideUntrustedLabel,
-            isPasswordOf = { it.isPassword },
-            childCountOf = { it.childCount },
-            isVisibleToUserOf = { it.isVisibleToUser },
-            viewIdOf = { it.viewIdResourceName },
-            classNameOf = { it.className?.toString() },
-            isClickableOf = { it.isClickable },
-            textOf = { it.text },
-            contentDescriptionOf = { it.contentDescription },
-            childAt = { parent, index -> parent.getChild(index) },
-            recycle = {
-                @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 34) it.recycle()
+        if (state[0] > 10 || state[1] > 120) return
+        val childCount = minOf(node.childCount, 20)
+        if (childCount == 0 && !node.isVisibleToUser) return
+        val viewId = node.viewIdResourceName?.trim().orEmpty()
+        if (viewId.isNotEmpty() && viewIds.size < 64) {
+            viewIds.add(viewId)
+        }
+        val isButton = insideButton || isActionButtonNode(node, viewId)
+        if (isButton && viewId.isNotEmpty() && buttonViewIds.size < 24 && !buttonViewIds.contains(viewId)) {
+            buttonViewIds.add(viewId)
+        }
+        val isUntrustedLabel = insideUntrustedLabel || InstallerScreenPolicy.isUntrustedAppLabelViewId(viewId)
+        val text = node.text
+        if (!text.isNullOrEmpty()) {
+            val chunk = text.toString().take(150).lowercase(Locale.ROOT)
+            if (out.isNotEmpty()) out.append(' ')
+            out.append(chunk)
+            if (!isUntrustedLabel) {
+                if (systemOut.isNotEmpty()) systemOut.append(' ')
+                systemOut.append(chunk)
             }
-        )
+            if (isButton && buttons.size < 24) buttons.add(chunk)
+            state[1]++
+        }
+        val desc = node.contentDescription
+        if (!desc.isNullOrEmpty()) {
+            val chunk = desc.toString().take(150).lowercase(Locale.ROOT)
+            if (out.isNotEmpty()) out.append(' ')
+            out.append(chunk)
+            if (!isUntrustedLabel) {
+                if (systemOut.isNotEmpty()) systemOut.append(' ')
+                systemOut.append(chunk)
+            }
+            if (isButton && buttons.size < 24) buttons.add(chunk)
+            state[1]++
+        }
+        if (childCount == 0) return
+        state[0]++
+        for (i in 0 until childCount) {
+            val child = node.getChild(i) ?: continue
+            try {
+                collect(child, out, systemOut, buttons, viewIds, buttonViewIds, state, isButton, isUntrustedLabel)
+            } finally {
+                @Suppress("DEPRECATION")
+                if (Build.VERSION.SDK_INT < 34) child.recycle()
+            }
+        }
+        state[0]--
     }
 
     private fun handleBrowserWindow(sourcePkg: String, eventType: Int, className: String) {
@@ -1395,20 +1252,6 @@ class InstallGuardService : AccessibilityService() {
             val nodes = runCatching { root.findAccessibilityNodeInfosByViewId(id) }.getOrNull() ?: return
             for (node in nodes) {
                 try {
-                    if (result is BrowserUrlPolicy.UrlBarObservation.Host ||
-                        node.packageName?.toString() != browserPkg ||
-                        !node.isVisibleToUser ||
-                        BrowserUrlPolicy.isInsideWebOrPasswordHierarchy(
-                            node = node,
-                            classNameOf = { it.className?.toString() },
-                            isPasswordOf = { it.isPassword },
-                            parentOf = { it.parent },
-                            recycle = {
-                                @Suppress("DEPRECATION")
-                                if (Build.VERSION.SDK_INT < 34) it.recycle()
-                            }
-                        )
-                    ) continue
                     inspect(node, id)
                 } finally {
                     @Suppress("DEPRECATION")
@@ -1444,7 +1287,7 @@ class InstallGuardService : AccessibilityService() {
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (depth > 18 || node.packageName?.toString() != browserPkg) return
             val type = node.className?.toString().orEmpty()
-            if (BrowserUrlPolicy.isWebContentClass(type) || node.isEditable || node.isPassword) return
+            if (type.contains("WebView") || type.contains("GeckoView") || node.isEditable || node.isPassword) return
             val id = node.viewIdResourceName
             if (id != null && BrowserUrlPolicy.isComposeUrlTag(id)) inspect(node, id)
             for (i in 0 until node.childCount) {
@@ -1525,10 +1368,7 @@ class InstallGuardService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
         val stillOnSameSite = try {
             val pkg = root.packageName?.toString().orEmpty()
-            if (BrowserUrlPolicy.shouldResetOnOtherPackage(pkg, pkg, packageName, cachedInstalledBrowsers)) {
-                leaveSuppressor.clearPackage(targetPkg)
-                false
-            } else if (pkg != targetPkg || pkg !in cachedInstalledBrowsers ||
+            if (pkg != targetPkg || pkg !in cachedInstalledBrowsers ||
                 packageKey(pkg) in prefsSnapshot.vpnExcludedApps
             ) {
                 false

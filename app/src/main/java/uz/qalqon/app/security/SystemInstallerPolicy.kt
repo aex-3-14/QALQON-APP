@@ -22,8 +22,6 @@ internal object SystemInstallerPolicy {
         "com.miui.packageinstaller",
         "com.miui.securitycenter",
         "com.oplus.packageinstaller",
-        "com.oplus.appdetail",
-        "com.coloros.appdetail",
         "com.coloros.safecenter",
         "com.huawei.android.packageinstaller",
         "com.huawei.systemmanager",

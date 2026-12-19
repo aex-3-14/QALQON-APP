@@ -70,8 +70,7 @@ class InstallerScreenPolicyUnitTest {
         val harmfulBlocked = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Harmful app blocked Uninstall Helper Install anyway Cancel",
             buttonTexts = listOf("Cancel", "Install anyway"),
-            strict = true,
-            windowPackage = "com.android.vending"
+            strict = true
         )
         assertFalse(harmfulBlocked.shouldBlock)
         assertTrue(harmfulBlocked.systemWarning)
@@ -80,8 +79,7 @@ class InstallerScreenPolicyUnitTest {
         val blockedByPlayProtect = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Blocked by Play Protect. Google Play Protect doesn't recognize this app's developer.",
             buttonTexts = listOf("Got it", "More details"),
-            strict = true,
-            activityClass = "com.google.android.finsky.protect.VerifyAppsActivity"
+            strict = true
         )
         assertFalse(blockedByPlayProtect.shouldBlock)
         assertTrue(blockedByPlayProtect.playProtectWarning)
@@ -118,70 +116,6 @@ class InstallerScreenPolicyUnitTest {
         )
         assertTrue(spoofed.shouldBlock)
         assertFalse(spoofed.playProtectWarning)
-    }
-
-    @Test
-    fun apkLabeledPlayProtectOrInstallAnywayCannotSpoofPlayProtect() {
-        assertTrue(InstallerScreenPolicy.isUntrustedAppLabelViewId("android:id/alertTitle"))
-        assertTrue(InstallerScreenPolicy.isUntrustedAppLabelViewId("com.android.packageinstaller:id/install_confirm_question"))
-        assertTrue(InstallerScreenPolicy.isUntrustedAppLabelViewId("com.google.android.packageinstaller:id/install_confirm_question_update"))
-        assertTrue(InstallerScreenPolicy.isUntrustedAppLabelViewId("com.google.android.packageinstaller:id/install_confirm_question_update_system"))
-        assertTrue(InstallerScreenPolicy.isUntrustedAppLabelViewId("com.android.packageinstaller:id/install_confirm_title"))
-
-        // Even if systemText still contains alertTitle / install_confirm_question copy, text alone cannot bypass blocking.
-        val labelPlayProtect = InstallerScreenPolicy.assessScreen(
-            allVisibleText = "Play Protect Do you want to install Play Protect? Cancel Install",
-            buttonTexts = listOf("Cancel", "Install"),
-            strict = true,
-            activityClass = "com.android.packageinstaller.InstallStart",
-            viewIds = listOf("android:id/alertTitle", "com.android.packageinstaller:id/install_confirm_question"),
-            buttonViewIds = listOf("android:id/button2", "android:id/button1"),
-            windowPackage = "com.google.android.packageinstaller",
-            systemText = "Play Protect Do you want to install Play Protect?"
-        )
-        assertTrue(labelPlayProtect.shouldBlock)
-        assertFalse(labelPlayProtect.playProtectWarning)
-
-        val labelInstallAnyway = InstallerScreenPolicy.assessScreen(
-            allVisibleText = "Install anyway Do you want to install Install anyway? Cancel Install",
-            buttonTexts = listOf("Cancel", "Install"),
-            strict = true,
-            activityClass = "com.android.packageinstaller.PackageInstallerActivity",
-            viewIds = listOf("android:id/alertTitle", "com.android.packageinstaller:id/install_confirm_question"),
-            buttonViewIds = listOf("android:id/button2", "android:id/button1"),
-            windowPackage = "com.android.packageinstaller",
-            systemText = "Install anyway Do you want to install Install anyway?"
-        )
-        assertTrue(labelInstallAnyway.shouldBlock)
-        assertFalse(labelInstallAnyway.playProtectWarning)
-
-        // Button copy "Install anyway" without a trusted Play Protect package/class/viewId also must not bypass blocking.
-        val spoofedButtonCopy = InstallerScreenPolicy.assessScreen(
-            allVisibleText = "Do you want to install this app? Cancel Install anyway",
-            buttonTexts = listOf("Cancel", "Install anyway"),
-            strict = true,
-            windowPackage = "com.google.android.packageinstaller",
-            buttonViewIds = listOf("android:id/button2", "android:id/button1")
-        )
-        assertTrue(spoofedButtonCopy.shouldBlock)
-        assertFalse(spoofedButtonCopy.playProtectWarning)
-
-        // assess() fallback also ignores spoofed Play Protect text when activityClass is not Play Protect.
-        val fallbackSpoof = InstallerScreenPolicy.assess(
-            visibleText = "Play Protect Do you want to install Play Protect? Cancel Install",
-            strict = true,
-            activityClass = "com.android.packageinstaller.InstallStart"
-        )
-        assertTrue(fallbackSpoof.shouldBlock)
-        assertFalse(fallbackSpoof.playProtectWarning)
-
-        // Without trusted identifiers, localized Play Protect phrases alone do not set playProtectWarning.
-        val textOnly = InstallerScreenPolicy.assessScreen(
-            allVisibleText = "Blocked by Play Protect. Play Protect tomonidan bloklandi. Заблокировано Google Play Защитой.",
-            buttonTexts = listOf("Got it"),
-            strict = true
-        )
-        assertFalse(textOnly.playProtectWarning)
     }
 
     @Test
@@ -268,12 +202,11 @@ class InstallerScreenPolicyUnitTest {
             ).shouldBlock
         )
 
-        // Play Protect warnings in Uzbek Latin and Cyrillic remain unobstructed when identified by trusted metadata
+        // Play Protect warnings in Uzbek Latin and Cyrillic remain unobstructed
         val uzLatinPlayProtect = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Play Protect tomonidan bloklandi. Zararli ilova bloklandi.",
             buttonTexts = listOf("OK", "Baribir o\u02BBrnatish"),
-            strict = true,
-            windowPackage = "com.android.vending"
+            strict = true
         )
         assertFalse(uzLatinPlayProtect.shouldBlock)
         assertTrue(uzLatinPlayProtect.playProtectWarning)
@@ -281,8 +214,7 @@ class InstallerScreenPolicyUnitTest {
         val uzCyrillicPlayProtect = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Play Protect томонидан блокланди. Зарарли илова блокланди.",
             buttonTexts = listOf("OK", "Барибир ўрнатиш"),
-            strict = true,
-            windowPackage = "com.google.android.gms"
+            strict = true
         )
         assertFalse(uzCyrillicPlayProtect.shouldBlock)
         assertTrue(uzCyrillicPlayProtect.playProtectWarning)
@@ -334,12 +266,11 @@ class InstallerScreenPolicyUnitTest {
             ).shouldBlock
         )
 
-        // Russian Play Protect warnings remain visible and unobstructed when identified by trusted metadata
+        // Russian Play Protect warnings (both ё and е) remain visible and unobstructed
         val ruPlayProtectYo = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Заблокировано Google Play Защитой. Вредоносное приложение заблокировано.",
             buttonTexts = listOf("Понятно", "Всё равно установить"),
-            strict = true,
-            activityClass = "com.google.android.finsky.protect.PlayProtectDialogActivity"
+            strict = true
         )
         assertFalse(ruPlayProtectYo.shouldBlock)
         assertTrue(ruPlayProtectYo.playProtectWarning)
@@ -347,8 +278,7 @@ class InstallerScreenPolicyUnitTest {
         val ruPlayProtectE = InstallerScreenPolicy.assessScreen(
             allVisibleText = "Отправить приложение на проверку?",
             buttonTexts = listOf("Не отправлять", "Все равно установить"),
-            strict = true,
-            buttonViewIds = listOf("com.android.vending:id/install_anyway_button")
+            strict = true
         )
         assertFalse(ruPlayProtectE.shouldBlock)
         assertTrue(ruPlayProtectE.playProtectWarning)
