@@ -9,11 +9,13 @@ internal class VpnDenialLogger {
     private val lastAllowlistLogAt = AtomicLong(0L)
     private val lastAiLogAt = AtomicLong(0L)
     private val lastCnameLogAt = AtomicLong(0L)
+    private val lastSessionLogAt = AtomicLong(0L)
 
     fun reset() {
         lastAllowlistLogAt.set(0L)
         lastAiLogAt.set(0L)
         lastCnameLogAt.set(0L)
+        lastSessionLogAt.set(0L)
     }
 
     fun logAllowlistBlock(
@@ -41,6 +43,21 @@ internal class VpnDenialLogger {
         val prev = stampRef.get()
         if (now - prev >= 15_000L && stampRef.compareAndSet(prev, now)) {
             DebugLog.info(context, "DNSPolicy", "$reason (total=$categoryCount)")
+        }
+    }
+
+    fun logSessionBlock(
+        context: Context,
+        @Suppress("UNUSED_PARAMETER") packet: PacketCodec.Request,
+        @Suppress("UNUSED_PARAMETER") matchedRule: String?,
+        @Suppress("UNUSED_PARAMETER") appLabelProvider: () -> String,
+        reason: String,
+        sessionCount: Long
+    ) {
+        val now = System.currentTimeMillis()
+        val prev = lastSessionLogAt.get()
+        if (now - prev >= 15_000L && lastSessionLogAt.compareAndSet(prev, now)) {
+            DebugLog.info(context, "DNSPolicy", "$reason (total=$sessionCount)")
         }
     }
 

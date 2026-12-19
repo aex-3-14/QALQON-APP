@@ -3,6 +3,7 @@ package uz.qalqon.app.ui
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.animation.ValueAnimator
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -14,6 +15,7 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -61,6 +63,7 @@ import uz.qalqon.app.updates.AllowlistUpdater
 import uz.qalqon.app.updates.AppAllowlistUpdater
 import uz.qalqon.app.updates.ThreatStore
 import uz.qalqon.app.updates.ThreatUpdater
+import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.Quad9VpnService
 import java.lang.ref.WeakReference
 
@@ -111,12 +114,10 @@ class MainActivity : ComponentActivity() {
     internal var initialScanProgress: ProgressBar? = null
     internal var initialScanCaption: TextView? = null
     internal var initialScanCurrentView: TextView? = null
-    internal var scanTechnicalExpanded = false
     internal var lastResultRingAnimationId = ""
     internal var handledScanId = ""
     internal var appsFilter = "all"
     internal var appsLimit = 30
-    internal var scanIssueFilter = "all"
     internal var storedFilter = "all"
     // The package-manager inventory, its freshness checks, and icon decoding are
     // expensive Binder/file operations. Do not do them during a UI frame.
@@ -135,6 +136,8 @@ class MainActivity : ComponentActivity() {
     internal var preConsentSubpage: String? = null
     internal var dnsOrigin = "advanced_details"
     internal var messengerQuad9Origin = "dns"
+    internal var appsOrigin = "home"
+    internal var storedApksOrigin = "home"
     internal var exclusionApps: List<VpnAppRow>? = null
     internal var refreshExclusions: (() -> Unit)? = null
     internal var messengerQuad9Apps: List<VpnAppRow>? = null
@@ -145,7 +148,13 @@ class MainActivity : ComponentActivity() {
     internal var storedSearchRunnable: Runnable? = null
     internal val debugBridge = DebugMenuBridge(this)
     internal var lastDisplayedVpnState: Boolean? = null
+    internal var lastDisplayedVpnWaiting: Boolean? = null
     internal var hasResumedOnce = false
+    private var activityStopped = false
+    private var pendingRenderWhenStarted = false
+    private val activeDialogs = mutableSetOf<AlertDialog>()
+    @Volatile internal var threatWaiterPending = false
+    @Volatile internal var aiWaiterPending = false
     private var lastReconcileAt = 0L
     internal var homeScanSubtitle: TextView? = null
     internal var homeScanProgressBar: ProgressBar? = null
@@ -169,7 +178,9 @@ class MainActivity : ComponentActivity() {
     private fun invalidateVpnApps() {
         exclusionApps = null
         messengerQuad9Apps = null
-        if (page == "vpn_exclusions" || page == "messenger_quad9") render()
+        if (page == "vpn_exclusions" || page == "messenger_quad9") {
+            if (activityStopped) pendingRenderWhenStarted = true else render()
+        }
     }
 
     private val vpnReceiver = object : BroadcastReceiver() {
@@ -178,19 +189,27 @@ class MainActivity : ComponentActivity() {
             if (uninstallUiPending) return
             if (intent?.action == AppAllowlistUpdater.ACTION_CHANGED) {
                 invalidateVpnApps()
-                if (page == "update_settings") render()
+                if (page == "update_settings") {
+                    if (activityStopped) pendingRenderWhenStarted = true else render()
+                }
             } else if (intent?.action == ProtectionStatus.ACTION_GUARD_CHANGED) {
                 cachedAccessAt = -1L
                 refreshUiCache()
-                refreshProtection()
+                if (activityStopped) pendingRenderWhenStarted = true else refreshProtection()
             } else if (intent?.action == ProtectionStatus.ACTION_UPDATED &&
-                page in setOf("home", "apps") && !scanInProgress && !initialScanRunning) render()
-            else if (intent?.action == Quad9VpnService.ACTION_STATE_CHANGED &&
-                (lastDisplayedVpnState != vpnLive() || page == "home" || page == "dns" || page == "web_home")) {
+                page in setOf("home", "apps") && !scanInProgress && !initialScanRunning) {
+                if (activityStopped) pendingRenderWhenStarted = true else render()
+            } else if (intent?.action == Quad9VpnService.ACTION_STATE_CHANGED &&
+                (lastDisplayedVpnState != vpnLive() || lastDisplayedVpnWaiting != vpnWaiting() ||
+                    page == "home" || page == "dns" || page == "web_home")) {
                 when (page) {
-                    "setup", "privacy" -> render()
-                    "home", "dns", "web_home", "messenger_quad9" -> refreshProtection()
-                    else -> lastDisplayedVpnState = vpnLive()
+                    "setup", "privacy" -> if (activityStopped) pendingRenderWhenStarted = true else render()
+                    "home", "dns", "web_home", "messenger_quad9" ->
+                        if (activityStopped) pendingRenderWhenStarted = true else refreshProtection()
+                    else -> {
+                        lastDisplayedVpnState = vpnLive()
+                        lastDisplayedVpnWaiting = vpnWaiting()
+                    }
                 }
             }
         }
@@ -209,6 +228,7 @@ class MainActivity : ComponentActivity() {
     internal fun refreshProtection() {
         refreshProtectionViews.forEach { it() }
         lastDisplayedVpnState = vpnLive()
+        lastDisplayedVpnWaiting = vpnWaiting()
     }
 
     internal val p get() = cachedPalette ?: UiKit.palette(this).also { cachedPalette = it }
@@ -254,6 +274,8 @@ class MainActivity : ComponentActivity() {
         if (target == "messenger_quad9") {
             messengerQuad9Origin = if (page in setOf("web_home", "dns", "advanced_details")) page else "dns"
         }
+        if (target == "apps") appsOrigin = if (page == "scan_more") "scan_more" else "home"
+        if (target == "stored_apks") storedApksOrigin = if (page == "scan_more") "scan_more" else "home"
         debugBridge.onEnterPage(target)
         page = target
         render()
@@ -296,6 +318,15 @@ class MainActivity : ComponentActivity() {
         else checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
     internal fun vpnLive() = Quad9VpnService.isRunning && Prefs.vpnAllowed(this) && !Prefs.isPaused(this)
+    internal fun vpnWaiting() = Quad9VpnService.isWaitingForNetwork && Prefs.vpnAllowed(this) && !Prefs.isPaused(this)
+
+    private fun ensureVpnRunningIfAllowed() {
+        if (!Prefs.accepted(this) || !Prefs.isOnboarded(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) return
+        if (Quad9VpnService.isRunning || Quad9VpnService.isStarting || Quad9VpnService.isWaitingForNetwork) return
+        if (PrivateDnsStatus.strictHostname(this) != null) return
+        if (VpnService.prepare(this) != null) return
+        startVpn()
+    }
 
     /** Presentation only: an existing High-risk warning is shown in the red tab
      *  consistently with manual scan and installed-app result screens.
@@ -334,8 +365,21 @@ class MainActivity : ComponentActivity() {
         window.protectTouches()
         ScanUiState.activeActivity = WeakReference(this)
         debugBridge.onActivityCreated()
-        ThreatUpdater.purgeOldKey(this)
-        ThreatStore.preloadAsync(this)
+        val startupCtx = applicationContext
+        val acceptedOnCreate = Prefs.accepted(this)
+        Thread({
+            runCatching { ThreatUpdater.purgeOldKey(startupCtx) }
+            if (acceptedOnCreate) {
+                runCatching { BackgroundScanJob.schedule(startupCtx) }
+                runCatching { ThreatUpdater.schedule(startupCtx) }
+            }
+        }, "QALQON-StartupSchedule").apply {
+            isDaemon = true
+            priority = (Thread.NORM_PRIORITY - 1).coerceAtLeast(Thread.MIN_PRIORITY)
+        }.start()
+        if (ThreatStore.totalBundledCount(this) == 0) {
+            ThreatStore.preloadAsync(this)
+        }
         AllowlistUpdater.preloadAsync(this)
         AppAllowlistUpdater.preloadAsync(this)
         if (vpnLive() && Prefs.aiPhishingProtection(this)) {
@@ -371,6 +415,9 @@ class MainActivity : ComponentActivity() {
                 if (page != "home") {
                     show(when {
                         debugBridge.isDebugPage(page) -> "advanced"
+                        page == "scan_more" -> "scan"
+                        page == "apps" -> appsOrigin
+                        page == "stored_apks" -> storedApksOrigin
                         page == "advanced_details" -> "advanced"
                         page == "privacy_info" -> "privacy"
                         page == "web_home" -> "home"
@@ -400,12 +447,12 @@ class MainActivity : ComponentActivity() {
             pendingDownloadsAfterPermission = savedInstanceState.getBoolean("pending_downloads")
             dnsOrigin = savedInstanceState.getString("dns_origin", "advanced_details")
             messengerQuad9Origin = savedInstanceState.getString("messenger_quad9_origin", "dns")
+            appsOrigin = savedInstanceState.getString("apps_origin", "home")
+            storedApksOrigin = savedInstanceState.getString("stored_apks_origin", "home")
             appsFilter = savedInstanceState.getString("apps_filter", "all")
             storedFilter = savedInstanceState.getString("stored_filter", "all")
             storedQuery = savedInstanceState.getString("stored_query", "")
-            scanIssueFilter = savedInstanceState.getString("scan_issue_filter", "all")
             consentChecked = savedInstanceState.getBoolean("consent_checked", false)
-            scanTechnicalExpanded = savedInstanceState.getBoolean("scan_technical_expanded", false)
         }
         if (lastResult == null && ScanUiState.lastFileResult != null) {
             lastResult = ScanUiState.lastFileResult
@@ -428,8 +475,7 @@ class MainActivity : ComponentActivity() {
                 Prefs.backgroundScan(this) && !Prefs.isPaused(this)
         }
         if (!Prefs.accepted(this)) consent() else {
-            BackgroundScanJob.schedule(this)
-            ThreatUpdater.schedule(this)
+            ensureVpnRunningIfAllowed()
             Notifier.updateStatus(this)
             render()
             resumeRequestedDownloadsScan()
@@ -446,12 +492,12 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("pending_downloads", pendingDownloadsAfterPermission)
         outState.putString("dns_origin", dnsOrigin)
         outState.putString("messenger_quad9_origin", messengerQuad9Origin)
+        outState.putString("apps_origin", appsOrigin)
+        outState.putString("stored_apks_origin", storedApksOrigin)
         outState.putString("apps_filter", appsFilter)
         outState.putString("stored_filter", storedFilter)
         outState.putString("stored_query", storedQuery)
-        outState.putString("scan_issue_filter", scanIssueFilter)
         outState.putBoolean("consent_checked", consentChecked)
-        outState.putBoolean("scan_technical_expanded", scanTechnicalExpanded)
         debugBridge.saveInstanceState(outState)
         super.onSaveInstanceState(outState)
     }
@@ -466,6 +512,7 @@ class MainActivity : ComponentActivity() {
             Prefs.accepted(this) && Prefs.isOnboarded(this)) ?: return false
         if (requested == page) return false
         page = requested
+        if (page == "apps") appsOrigin = "home"
         if (page == "scan") {
             val id = ManualScanWorker.activeId(this)
             if (id.isNotBlank()) scanSummary = ManualScanWorker.loadResult(this, id)
@@ -487,8 +534,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        activityStopped = false
+    }
+
     override fun onResume() {
         super.onResume()
+        activityStopped = false
         cachedAccessAt = -1L
         refreshUiCache()
         if (Prefs.accepted(this) && !isFinishing) {
@@ -502,12 +555,15 @@ class MainActivity : ComponentActivity() {
                 }, "QALQON-PkgReconcile").apply { isDaemon = true }.start()
             }
         }
+        val needDeferredRender = pendingRenderWhenStarted
+        pendingRenderWhenStarted = false
         if (Prefs.accepted(this) && !isFinishing && hasResumedOnce) {
             // An uninstall or permissions change may have occurred while Android settings were open.
             val skipUninstallRedraw = skipResumeRenderAfterUninstall
             skipResumeRenderAfterUninstall = false
             if (!uninstallUiPending && !skipUninstallRedraw) appsSnapshotAt = 0L
             PauseControl.resumeIfExpired(this)
+            ensureVpnRunningIfAllowed()
             if (!Prefs.isPaused(this)) Notifier.cancel(this, Notifier.PAUSED_ID)
             Notifier.updateStatus(this)
             resumeRequestedDownloadsScan()
@@ -520,12 +576,69 @@ class MainActivity : ComponentActivity() {
                     else -> render()
                 }
             }
+        } else if (needDeferredRender && Prefs.accepted(this) && !isFinishing && !uninstallUiPending) {
+            render()
         }
         hasResumedOnce = true
     }
 
+    private fun collapseStackedRoots() {
+        val parent = findViewById<FrameLayout>(android.R.id.content) ?: return
+        val top = parent.childCount - 1
+        if (top >= 0) {
+            parent.getChildAt(top)?.apply {
+                animate().cancel()
+                setLayerType(View.LAYER_TYPE_NONE, null)
+                alpha = 1f
+            }
+            for (i in top - 1 downTo 0) {
+                parent.removeViewAt(i)
+            }
+        }
+    }
+
+    private fun clearPageViewRefs() {
+        scanProgressBar = null
+        scanProgressRing = null
+        scanProgressText = null
+        scanCurrentText = null
+        initialScanProgress = null
+        initialScanCaption = null
+        initialScanCurrentView = null
+        homeScanSubtitle = null
+        homeScanProgressBar = null
+        homeScanCurrentLabel = null
+        refreshProtectionViews.clear()
+        refreshExclusions = null
+        refreshMessengerQuad9 = null
+    }
+
+    internal fun trackDialog(dialog: AlertDialog): AlertDialog {
+        if (isFinishing || isDestroyed) {
+            runCatching { dialog.dismiss() }
+            return dialog
+        }
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        return dialog
+    }
+
+    private fun dismissActiveDialogs() {
+        if (activeDialogs.isEmpty()) return
+        val copy = activeDialogs.toList()
+        activeDialogs.clear()
+        for (dialog in copy) {
+            runCatching { if (dialog.isShowing) dialog.dismiss() }
+        }
+    }
+
     override fun onStop() {
+        activityStopped = true
+        collapseStackedRoots()
         super.onStop()
+        if (!isChangingConfigurations) {
+            AppIcons.evictAll()
+        }
         if (!Quad9VpnService.isRunning) {
             AiPhishingStore.offload(this, "app_background")
         }
@@ -533,10 +646,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        AppIcons.onTrimMemory(level)
+        if (ThreatStore.onTrimMemory(level)) {
+            DebugLog.info(this, "ThreatDB", "Unloaded offline indexes (trim_memory_$level)")
+        }
         AiPhishingStore.onTrimMemory(this, level, vpnActive = Quad9VpnService.isRunning)
     }
 
     override fun onDestroy() {
+        dismissActiveDialogs()
+        clearPageViewRefs()
+        activeScroll = null
         if (ScanUiState.activeActivity?.get() === this) {
             ScanUiState.activeActivity = null
         }
@@ -594,7 +714,7 @@ class MainActivity : ComponentActivity() {
                     scanSummary = ManualScanWorker.loadResult(this, active)
                         ?: DeviceScanner.Summary(0, 0, 0, 0, 0, false,
                             info.state != WorkInfo.State.SUCCEEDED, emptyList())
-                    if (page == "scan" || page == "home" || page == "apps") render()
+                    if (page == "scan" || page == "scan_more" || page == "home" || page == "apps") render()
                     resumeRequestedDownloadsScan()
                     val summary = scanSummary
                     if (summary != null && !summary.cancelled && summary.warnings > 0) {
@@ -732,7 +852,7 @@ class MainActivity : ComponentActivity() {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/vnd.android.package-archive", "application/octet-stream", "application/zip"))
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/vnd.android.package-archive", "application/zip", "application/x-zip-compressed", "application/x-zip", "application/octet-stream"))
         }
         runCatching { startActivityForResult(intent, selectApk) }.onFailure {
             DebugLog.error(this, "File", "Could not open file chooser", it)
@@ -774,15 +894,17 @@ class MainActivity : ComponentActivity() {
                 History.append(appCtx, record.title, record.verdict, record.detail)
                 ScanUiState.lastFileResult = result
                 ScanUiState.fileScanInFlight = false
-                val target = ScanUiState.activeActivity?.get() ?: this
+                val target = ScanUiState.activeActivity?.get() ?: return@Thread
+                if (target.isFinishing || target.isDestroyed) return@Thread
                 target.runOnUiThread {
-                    if (!target.isFinishing && !target.isDestroyed) {
-                        target.lastResult = result
-                        if (target.page == "file_result") target.render()
+                    val live = ScanUiState.activeActivity?.get() ?: return@runOnUiThread
+                    if (!live.isFinishing && !live.isDestroyed) {
+                        live.lastResult = result
+                        if (live.page == "file_result") live.render()
                         if (result.verdict == Verdict.MALICIOUS || result.verdict == Verdict.SUSPICIOUS) {
-                            target.showThreatWarning(
+                            live.showThreatWarning(
                                 result.label,
-                                result.reasons.map { target.localizedReason(it, apkFile = true) }.distinct().joinToString("\n")
+                                result.reasons.map { live.localizedReason(it, apkFile = true) }.distinct().joinToString("\n")
                             )
                         }
                     }
@@ -792,15 +914,18 @@ class MainActivity : ComponentActivity() {
     }
 
     internal fun render(themeTransition: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        if (activityStopped) {
+            pendingRenderWhenStarted = true
+            return
+        }
         if (!Prefs.accepted(this)) { consent(); return }
         refreshUiCache()
         val parent = findViewById<FrameLayout>(android.R.id.content)
         val dir = navigationDirection
         navigationDirection = 0
         val restoreY = if (lastRenderedPage == page && dir == 0) activeScroll?.scrollY ?: 0 else 0
-        refreshProtectionViews.clear()
-        refreshExclusions = null
-        refreshMessengerQuad9 = null
+        clearPageViewRefs()
         lastRenderedPage = page
         // Opaque pages: no half-transparent former page bleeding behind the current page.
         val root = UiKit.stack(this)
@@ -844,16 +969,23 @@ class MainActivity : ComponentActivity() {
                 "third_party_notices" -> thirdPartyNoticesPage(c, beforeConsent = false)
                 "setup" -> setup(c)
                 "scan" -> scanPage(c)
+                "scan_more" -> scanMorePage(c)
                 "apps" -> appsPage(c)
                 "stored_apks" -> storedApksPage(c)
                 "file_result" -> filePage(c)
                 else -> home(c)
             }
         }
-        if (page != "setup" && page != "scan") navigation(root)
+        if (page != "setup" && !(page == "scan" && (scanInProgress || initialScanRunning))) navigation(root)
         // Replacing the entire hierarchy and posting scrollTo() used to draw one frame
         // at scrollY=0 before jumping back. Keep the previous screen until a layout of
         // the replacement is ready; restore before its very first visible frame.
+        // Never let rapid re-renders before onPreDraw pile up more than one outgoing tree.
+        if (parent.childCount > 1) {
+            for (i in parent.childCount - 2 downTo 0) {
+                parent.removeViewAt(i)
+            }
+        }
         val previous = parent.getChildAt(parent.childCount - 1)
         val restored = restoreY
         val animateTheme = themeTransition && previous != null && ValueAnimator.areAnimatorsEnabled()
@@ -922,7 +1054,7 @@ class MainActivity : ComponentActivity() {
             "advanced", "advanced_details", "scan_settings", "update_settings", "dns", "vpn_exclusions", "legal", "privacy", "privacy_info", "third_party_services", "third_party_notices" ->
                 l("Sozlamalar", "Созламалар", "Настройки", "Settings")
             "web_home" -> l("Veb-himoya", "Веб-ҳимоя", "Защита сайтов", "Web protection")
-            "scan", "apps", "file_result", "stored_apks" ->
+            "scan", "scan_more", "apps", "file_result", "stored_apks" ->
                 l("Tekshiruv natijalari", "Текширув натижалари", "Результаты проверки", "Scan results")
             else -> l("Telefon himoyasi", "Телефон ҳимояси", "Защита телефона", "Phone protection")
         }

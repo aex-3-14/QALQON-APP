@@ -15,6 +15,7 @@ import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.updates.AppAllowlistUpdater
 import uz.qalqon.app.vpn.Quad9VpnService
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /**
  * Android 8+ (API 26+) compliant package lifecycle monitor.
@@ -35,6 +36,9 @@ object PackageMonitor {
     private val recentAdds = ConcurrentHashMap<String, Long>()
     private val recentRemovals = ConcurrentHashMap<String, Long>()
     private val reconcileLock = Any()
+    private val removalExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "QALQON-PkgRemoval").apply { isDaemon = true }
+    }
 
     fun isValidPackage(context: Context, pkg: String?): Boolean =
         pkg != null && pkg != context.packageName && pkgRegex.matches(pkg)
@@ -79,11 +83,27 @@ object PackageMonitor {
                     }
                     Intent.ACTION_PACKAGE_REMOVED -> {
                         if (intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)) return
-                        handlePackageRemoved(ctx, name)
+                        val appCtx = ctx.applicationContext
+                        val pending = goAsync()
+                        removalExecutor.execute {
+                            try {
+                                handlePackageRemoved(appCtx, name)
+                            } finally {
+                                runCatching { pending.finish() }
+                            }
+                        }
                         onPackageChanged?.invoke(name)
                     }
                     Intent.ACTION_PACKAGE_FULLY_REMOVED -> {
-                        handlePackageRemoved(ctx, name)
+                        val appCtx = ctx.applicationContext
+                        val pending = goAsync()
+                        removalExecutor.execute {
+                            try {
+                                handlePackageRemoved(appCtx, name)
+                            } finally {
+                                runCatching { pending.finish() }
+                            }
+                        }
                         onPackageChanged?.invoke(name)
                     }
                 }
@@ -135,6 +155,7 @@ object PackageMonitor {
                 appCtx.startService(
                     Intent(appCtx, Quad9VpnService::class.java)
                         .setAction(Quad9VpnService.ACTION_RECONFIGURE)
+                        .putExtra(Quad9VpnService.EXTRA_REASON, "package_change:$pkg")
                 )
             }
         }

@@ -16,7 +16,15 @@ import java.security.MessageDigest
 object ScanCache {
     private const val ANALYSIS_TTL = 24L * 60 * 60 * 1000
     private const val HASH_TTL = 7L * 24 * 60 * 60 * 1000
+    internal const val HASH_MAX_ENTRIES = 600
+    private const val HASH_PRUNE_SLACK = 60
+    internal const val ANALYSIS_MAX_ENTRIES = 350
+    private const val ANALYSIS_PRUNE_SLACK = 50
     private const val POLICY_PREFIX = "heuristics14-verified-stores:v8:api30-splits-dexlite"
+    private val SHA256_REGEX = Regex("[0-9a-f]{64}")
+    private class CacheState(var knownSize: Int = -1)
+    private val hashState = CacheState()
+    private val analysisState = CacheState()
     private fun analysis(c: Context) = c.getSharedPreferences("installed_apk_analysis", Context.MODE_PRIVATE)
     private fun fingerprints(c: Context) = c.getSharedPreferences("installed_apk_sha256", Context.MODE_PRIVATE)
     private fun id(f: File): String = idForText(f.absolutePath)
@@ -24,36 +32,93 @@ object ScanCache {
         .digest(text.toByteArray()).take(12)
         .joinToString("") { "%02x".format(it.toInt() and 255) }
     private fun fileSignature(f: File) = "${f.length()}:${f.lastModified()}"
-    private fun validTime(time: Long, ttl: Long) = System.currentTimeMillis() - time in 0..ttl
-    private fun pruneExpired(pref: android.content.SharedPreferences, ttl: Long) {
-        val all = pref.all
-        if (all.size <= 600) return
-        val editor = pref.edit()
-        var removed = 0
-        for ((k, v) in all) {
-            val expired = runCatching {
-                val o = JSONObject(v as? String ?: "")
-                !validTime(o.getLong("time"), ttl)
-            }.getOrDefault(true)
-            if (expired) {
-                editor.remove(k)
-                removed++
+    private fun validTime(time: Long, ttl: Long, nowMs: Long = System.currentTimeMillis()) = nowMs - time in 0..ttl
+    private fun parseEntryTime(raw: String?): Long? {
+        if (raw.isNullOrEmpty()) return null
+        return runCatching { JSONObject(raw).getLong("time") }.getOrNull()
+    }
+
+    /**
+     * Removes malformed/expired entries and, if live entries still exceed [maxEntries],
+     * evicts the oldest entries by timestamp so SharedPreferences stays bounded within TTL.
+     */
+    internal fun selectKeysToEvict(
+        entries: List<Pair<String, Long?>>,
+        nowMs: Long,
+        ttlMs: Long,
+        maxEntries: Int,
+        keepKey: String? = null
+    ): List<String> {
+        val toEvict = ArrayList<String>()
+        val live = ArrayList<Pair<String, Long>>(entries.size)
+        for ((key, time) in entries) {
+            if (key == keepKey) continue
+            if (time == null || nowMs - time !in 0L..ttlMs) {
+                toEvict.add(key)
+            } else {
+                live.add(key to time)
             }
         }
-        if (removed > 0) editor.apply()
+        val maxOthers = if (keepKey != null) (maxEntries - 1).coerceAtLeast(0) else maxEntries.coerceAtLeast(0)
+        if (live.size > maxOthers) {
+            live.sortBy { it.second }
+            val excess = live.size - maxOthers
+            for (i in 0 until excess) {
+                toEvict.add(live[i].first)
+            }
+        }
+        return toEvict
     }
+
+    private fun putWithBoundedPrune(
+        pref: android.content.SharedPreferences,
+        state: CacheState,
+        key: String,
+        value: String,
+        ttlMs: Long,
+        maxEntries: Int,
+        pruneSlack: Int,
+        nowMs: Long
+    ) {
+        synchronized(state) {
+            val initialCheck = state.knownSize < 0
+            val shouldCheckAll = initialCheck || state.knownSize >= maxEntries + pruneSlack
+            if (shouldCheckAll) {
+                val all = pref.all
+                val existed = all.containsKey(key)
+                if (all.size > maxEntries || state.knownSize >= maxEntries + pruneSlack) {
+                    val parsed = all.entries.map { (k, v) -> k to parseEntryTime(v as? String) }
+                    val evict = selectKeysToEvict(parsed, nowMs, ttlMs, maxEntries, keepKey = key)
+                    val editor = pref.edit()
+                    for (k in evict) editor.remove(k)
+                    editor.putString(key, value).apply()
+                    state.knownSize = (all.size - evict.size) + (if (existed) 0 else 1)
+                    return
+                }
+                state.knownSize = all.size + (if (existed) 0 else 1)
+                pref.edit().putString(key, value).apply()
+                return
+            }
+            val existed = pref.contains(key)
+            pref.edit().putString(key, value).apply()
+            if (!existed) state.knownSize++
+        }
+    }
+
     private fun storedHash(c: Context, f: File, key: String, signature: String): String? {
         val pref = fingerprints(c)
+        val now = System.currentTimeMillis()
         runCatching {
             val o = JSONObject(pref.getString(key, "") ?: "")
             val sha = o.getString("sha")
-            if (o.getString("sig") == signature && validTime(o.getLong("time"), HASH_TTL) &&
-                sha.matches(Regex("[0-9a-f]{64}"))) return sha
+            if (o.getString("sig") == signature && validTime(o.getLong("time"), HASH_TTL, now) &&
+                SHA256_REGEX.matches(sha)) return sha
         }
         val sha = ScanEngine.sha256(f) ?: return null
-        pruneExpired(pref, HASH_TTL)
-        pref.edit().putString(key, JSONObject().put("sig", signature)
-            .put("time", System.currentTimeMillis()).put("sha", sha).toString()).apply()
+        val writeNow = System.currentTimeMillis()
+        val encoded = JSONObject().put("sig", signature)
+            .put("time", writeNow).put("sha", sha).toString()
+        putWithBoundedPrune(pref, hashState, key, encoded, HASH_TTL, HASH_MAX_ENTRIES, HASH_PRUNE_SLACK, writeNow)
         return sha
     }
     /** Reuse the existing fingerprint cache for a user-requested external lookup.
@@ -170,12 +235,20 @@ object ScanCache {
             unverifiedStoreFallback = { pkgName, sha, cov -> ScanEngine.unverifiedStoreFallbackResult(c, pkgName, sha, cov) }
         )
         if (!cancel() && detail.result.coverage != ScanCoverage.NOT_ANALYZED) {
-            val data = JSONObject().put("fp", policyFingerprint).put("time", System.currentTimeMillis())
+            val writeNow = System.currentTimeMillis()
+            val data = JSONObject().put("fp", policyFingerprint).put("time", writeNow)
                 .put("verdict", detail.result.verdict.name).put("score", detail.result.score)
                 .put("coverage", detail.result.coverage.name).put("reasons", JSONArray(detail.result.reasons))
-            val analysisPrefs = analysis(c)
-            pruneExpired(analysisPrefs, ANALYSIS_TTL)
-            analysisPrefs.edit().putString(key, data.toString()).apply()
+            putWithBoundedPrune(
+                pref = analysis(c),
+                state = analysisState,
+                key = key,
+                value = data.toString(),
+                ttlMs = ANALYSIS_TTL,
+                maxEntries = ANALYSIS_MAX_ENTRIES,
+                pruneSlack = ANALYSIS_PRUNE_SLACK,
+                nowMs = writeNow
+            )
         }
         return detail
     }

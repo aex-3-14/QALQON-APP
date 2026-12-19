@@ -13,6 +13,7 @@ import org.json.JSONObject
 object AppVerdictStore {
     private const val PREFS = "installed_app_report"
     private const val KEY = "apps_v2"
+    internal const val MAX_ENTRIES = 2000
     @Volatile private var cachedRaw: String? = null
     @Volatile private var cachedList: List<Entry> = emptyList()
     data class InstallSourceSnapshot(
@@ -149,21 +150,52 @@ object AppVerdictStore {
             info?.lastUpdateTime ?: 0L, System.currentTimeMillis(), inspected, ThreatStore.revision(c),
             systemApp, coverage, if (officialSource) store else "", versionCode, versionName)
     }
+    internal fun mergeEntries(
+        existing: List<Entry>,
+        updates: Collection<Entry>,
+        maxEntries: Int = MAX_ENTRIES
+    ): List<Entry> {
+        if (updates.isEmpty()) return if (existing.size > maxEntries) existing.takeLast(maxEntries) else existing
+        val map = LinkedHashMap<String, Entry>(existing.size + updates.size)
+        for (entry in existing) map[entry.pkg] = entry
+        for (entry in updates) {
+            // Re-insert so updated packages stay at the tail if capped at maxEntries.
+            map.remove(entry.pkg)
+            map[entry.pkg] = entry
+        }
+        val merged = map.values.toList()
+        return if (merged.size > maxEntries) merged.subList(merged.size - maxEntries, merged.size) else merged
+    }
+
+    private fun serialize(entries: List<Entry>): String {
+        val data = JSONArray()
+        entries.forEach { data.put(json(it)) }
+        return data.toString()
+    }
+
     @Synchronized fun replace(c: Context, entries: List<Entry>, startedAt: Long = Long.MAX_VALUE) {
         // Preserve reports from packages installed while the full scan was running.
         // Background checks do not rescan system APKs. Keep prior user-requested
         // system reports until an actual version/revision change invalidates them.
         val fresh = load(c).filter { it.checkedAt > startedAt || it.systemApp }
         val newerPackages = fresh.map { it.pkg }.toSet()
-        val merged = entries.filter { it.pkg !in newerPackages } + fresh
-        val data = JSONArray()
-        merged.take(2000).forEach { data.put(json(it)) }
-        prefs(c).edit().putString(KEY, data.toString()).putLong("completed", System.currentTimeMillis()).commit()
+        val combined = entries.filter { it.pkg !in newerPackages } + fresh
+        val saved = if (combined.size > MAX_ENTRIES) combined.takeLast(MAX_ENTRIES) else combined
+        val raw = serialize(saved)
+        if (prefs(c).edit().putString(KEY, raw).putLong("completed", System.currentTimeMillis()).commit()) {
+            cachedRaw = raw
+            cachedList = saved
+        }
     }
     @Synchronized fun remove(c: Context, pkg: String) {
-        val data = JSONArray()
-        load(c).filter { it.pkg != pkg }.forEach { data.put(json(it)) }
-        prefs(c).edit().putString(KEY, data.toString()).commit()
+        val current = load(c)
+        val remaining = current.filter { it.pkg != pkg }
+        if (remaining.size == current.size) return
+        val raw = serialize(remaining)
+        if (prefs(c).edit().putString(KEY, raw).commit()) {
+            cachedRaw = raw
+            cachedList = remaining
+        }
     }
 
     @Synchronized fun removeAll(c: Context, pkgs: Collection<String>) {
@@ -172,19 +204,27 @@ object AppVerdictStore {
         val current = load(c)
         val remaining = current.filter { it.pkg !in drop }
         if (remaining.size == current.size) return
-        val data = JSONArray()
-        remaining.forEach { data.put(json(it)) }
-        prefs(c).edit().putString(KEY, data.toString()).commit()
+        val raw = serialize(remaining)
+        if (prefs(c).edit().putString(KEY, raw).commit()) {
+            cachedRaw = raw
+            cachedList = remaining
+        }
     }
 
-    @Synchronized fun put(c: Context, entry: Entry): Boolean {
-        val items = load(c).filter { it.pkg != entry.pkg }.toMutableList()
-        items.add(entry)
-        val data = JSONArray()
-        items.take(2000).forEach { data.put(json(it)) }
-        // A single post-install scan must not pretend a complete-device scan finished.
-        return prefs(c).edit().putString(KEY, data.toString()).commit()
+    @Synchronized fun putAll(c: Context, entries: Collection<Entry>): Boolean {
+        if (entries.isEmpty()) return true
+        val merged = mergeEntries(load(c), entries)
+        val raw = serialize(merged)
+        // A partial or post-install scan must not pretend a complete-device scan finished.
+        val ok = prefs(c).edit().putString(KEY, raw).commit()
+        if (ok) {
+            cachedRaw = raw
+            cachedList = merged
+        }
+        return ok
     }
+
+    @Synchronized fun put(c: Context, entry: Entry): Boolean = putAll(c, listOf(entry))
     @Synchronized fun load(c: Context): List<Entry> {
         val raw = prefs(c).getString(KEY, null) ?: run {
             cachedRaw = null
@@ -197,7 +237,7 @@ object AppVerdictStore {
         }
         val parsed = runCatching {
             val array = JSONArray(raw)
-            (0 until minOf(array.length(), 2000)).mapNotNull { i ->
+            (0 until minOf(array.length(), MAX_ENTRIES)).mapNotNull { i ->
                 runCatching {
                     val obj = array.getJSONObject(i)
                     Entry(obj.getString("pkg"), obj.optString("name"), Verdict.valueOf(obj.getString("verdict")),
@@ -215,10 +255,10 @@ object AppVerdictStore {
         cachedList = parsed
         return parsed
     }
-    /** Single PackageManager fetch instead of an IPC call per result on the UI thread. */
-    fun loadFresh(c: Context): List<Entry> {
+    /** Single PackageManager fetch reused across reconciliation and list loading. */
+    fun fetchInstalledSnapshot(c: Context): Map<String, Triple<Long, Boolean, Long>>? {
         val pm = c.packageManager
-        val installed = runCatching {
+        return runCatching {
             @Suppress("DEPRECATION")
             val all = if (Build.VERSION.SDK_INT >= 33)
                 pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(0))
@@ -228,7 +268,15 @@ object AppVerdictStore {
                 val system = isSystemApp(flags)
                 info.packageName to Triple(info.lastUpdateTime, system, packageVersionCode(info))
             }
-        }.getOrNull() ?: return emptyList()
+        }.getOrNull()
+    }
+
+    /** Single PackageManager fetch instead of an IPC call per result on the UI thread. */
+    fun loadFresh(
+        c: Context,
+        preloadedInstalled: Map<String, Triple<Long, Boolean, Long>>? = null
+    ): List<Entry> {
+        val installed = preloadedInstalled ?: fetchInstalledSnapshot(c) ?: return emptyList()
         val revision = ThreatStore.revision(c)
         return load(c).filter { entry ->
             val state = installed[entry.pkg] ?: return@filter false

@@ -33,7 +33,7 @@ internal object AppAllowlistUpdater {
 
     fun count(c: Context) = active(c).additionalCount
     fun hasValidSnapshot(c: Context) = feeds.all { it.hasValidSnapshot(c) }
-    fun lastCheck(c: Context) = feeds.minOf { it.lastCheck(c) }
+    fun lastCheck(c: Context) = feeds.maxOf { it.lastCheck(c) }
     fun lastError(c: Context) = feeds.firstNotNullOfOrNull { it.lastError(c).ifBlank { null } }.orEmpty()
     fun nextRetryDelayMillis(c: Context, now: Long): Long = feeds
         .filterNot { it.hasValidSnapshot(c) }
@@ -45,7 +45,12 @@ internal object AppAllowlistUpdater {
     fun checkNow(c: Context, manual: Boolean = false): Set<Status> {
         // Readers keep the previous catalog until both independent checks finish.
         active(c)
-        val results = feeds.mapTo(mutableSetOf()) { it.checkNow(c, manual) }
+        val results = mutableSetOf<Status>()
+        for (feed in feeds) {
+            val status = feed.checkNow(c, manual)
+            results.add(status)
+            if (!manual && status == Status.OFFLINE) break
+        }
         if (Status.UPDATED in results) {
             synchronized(catalogLock) {
                 cache = ProtectedPackages(browser.active(c), messenger.active(c))
@@ -125,7 +130,7 @@ private class PackageFeed(val key: String, private val source: String) {
 
     fun checkNow(c: Context, manual: Boolean): Status {
         if (!manual && (!Prefs.accepted(c) || Prefs.isPaused(c) || !Prefs.autoUpdates(c))) return Status.DEFERRED
-        if (System.currentTimeMillis() < ThreatUpdater.nextAllowedAt(c, key)) return Status.DEFERRED
+        if (ThreatUpdater.isFeedBlockedForCheck(c, key, manual)) return Status.DEFERRED
         val hadValidSnapshot = hasValidSnapshot(c)
         val freshFor = if (manual) ThreatUpdater.MANUAL_INTERVAL_MS else ThreatUpdater.PERIODIC_FRESH_MS
         if (hadValidSnapshot && System.currentTimeMillis() - lastCheck(c) in 0L until freshFor) return Status.UNCHANGED
@@ -200,14 +205,17 @@ private class PackageFeed(val key: String, private val source: String) {
             ThreatUpdater.recordFeedResult(c, key, failed = false, missingRemote = false)
             if (changed) Status.UPDATED else Status.UNCHANGED
         } catch (e: Exception) {
-            if (e is java.io.IOException && !ThreatUpdater.hasActiveInternet(c)) {
+            val offline = e is java.io.IOException && !ThreatUpdater.hasActiveInternet(c)
+            if (offline || e is java.net.UnknownHostException) {
+                val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
                 if (!manual) {
-                    DebugLog.info(c, "AppAllowlist/$key", "No active internet during check; deferring until connection returns")
+                    val reason = if (offline) "No active internet" else "DNS resolution failed ($error)"
+                    DebugLog.info(c, "AppAllowlist/$key", "$reason during check; deferring until connection returns")
                     return Status.OFFLINE
                 }
-                val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
                 prefs(c).edit().putString("last_error", error).apply()
-                DebugLog.error(c, "AppAllowlist/$key", "Manual GitHub check failed while offline; last known-good app list retained", e)
+                val reason = if (offline) "while offline" else "($error)"
+                DebugLog.error(c, "AppAllowlist/$key", "Manual GitHub check failed $reason; last known-good app list retained", e)
                 return Status.FAILED
             }
             ThreatUpdater.recordFeedResult(c, key, failed = true,

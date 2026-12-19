@@ -86,13 +86,26 @@ object ScanEngine {
         val mime = runCatching { c.contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull()
         val normalizedName = HeuristicPolicy.normalizeFileName(displayName).lowercase(Locale.ROOT)
         val isExplicitZip = normalizedName.endsWith(".zip") ||
-            (kind != SplitArchiveScanner.ArchiveKind.APK && mime == "application/zip")
+            (kind != SplitArchiveScanner.ArchiveKind.APK &&
+                mime in setOf("application/zip", "application/x-zip-compressed", "application/x-zip"))
         return try {
             val input = c.contentResolver.openInputStream(uri)
                 ?: return SplitArchiveScanner.notScannedResult(displayName, "file could not be opened")
             if (kind == SplitArchiveScanner.ArchiveKind.SPLIT_ARCHIVE) {
                 return input.use { stream ->
                     SplitArchiveScanner.scanSplitArchiveStream(
+                        input = stream,
+                        label = displayName,
+                        allowLargeFiles = allowLarge,
+                        lowRam = lowRam,
+                        detectImpostorStore = true,
+                        matchHash = { sha -> ThreatStore.match(c, sha) }
+                    )
+                }
+            }
+            if (isExplicitZip) {
+                return input.use { stream ->
+                    SplitArchiveScanner.scanZipArchiveStream(
                         input = stream,
                         label = displayName,
                         allowLargeFiles = allowLarge,
@@ -111,13 +124,6 @@ object ScanEngine {
                     detectImpostorStore = true,
                     matchHash = { sha -> ThreatStore.match(c, sha) }
                 )
-            }
-            if (isExplicitZip) {
-                return if (streamOutcome.hitEncryption) {
-                    SplitArchiveScanner.notScannedResult(displayName, "archive is encrypted or password-protected")
-                } else {
-                    streamOutcome.result
-                }
             }
             if (streamOutcome.hitEncryption && streamOutcome.result.verdict != Verdict.MALICIOUS) {
                 val cachedApk = copyUriToTempApkBounded(c, uri, maxStreamBytes)
@@ -483,7 +489,8 @@ object ScanEngine {
         verifyOwnApk: (File, String) -> Boolean = { _, _ -> false },
         unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult = { pkgName, sha, cov ->
             unverifiedStoreFallbackForManifest(pkgName, sha, cov, fallbackManifestProvider())
-        }
+        },
+        precomputedBasePrecheck: SplitArchiveScanner.ZipPrecheckResult? = null
     ): PackageApkScanDetail {
         if (apkFiles.isEmpty()) {
             val res = if (unverifiedStoreApp) unverifiedStoreFallback(label, null, ScanCoverage.NOT_ANALYZED)
@@ -554,13 +561,15 @@ object ScanEngine {
         val deceptiveDoubleExtension = HeuristicPolicy.hasDeceptiveDoubleExtension(label) ||
             HeuristicPolicy.hasDeceptiveDoubleExtension(baseFile.name)
         val maxBaseArchiveUncompressed = maxArchiveUncompressedBytes(maxApkBytes)
-        val basePrecheck = SplitArchiveScanner.inspectZipCentralDirectory(
+        val basePrecheck = precomputedBasePrecheck ?: SplitArchiveScanner.inspectZipCentralDirectory(
             file = baseFile,
             maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
             maxTotalUncompressed = maxBaseArchiveUncompressed
         )
-        var encryptionFlagDetected = basePrecheck.encrypted ||
+        val basePrecheckFailed = basePrecheck.zipBomb || basePrecheck.entryLimitExceeded || basePrecheck.sizeLimitExceeded
+        val baseRawEncrypted = !basePrecheck.encrypted && !basePrecheckFailed &&
             (RawApkZipReader.openOrNull(baseFile)?.use { it.hasAnyEncryptionIndicator() } == true)
+        var encryptionFlagDetected = basePrecheck.encrypted || baseRawEncrypted
         var manifest: ApkManifestInfo? = try {
             manifestProvider(baseFile)
         } catch (t: Throwable) {
@@ -620,18 +629,25 @@ object ScanEngine {
         val dexBudget = if (lowRam) 14L * 1024 * 1024 else MAX_DEX
         val aggregateBudget = if (lowRam) 30L * 1024 * 1024 else MAX_TOTAL_DEX
         val analysisDeadline = System.nanoTime() + if (lowRam) 1_800_000_000L else 3_500_000_000L
-        val dexReports = ArrayList<DexLite.Report>()
+        val dexAccumulator = DexLite.ReportAccumulator()
 
         fun processAnalyzedDex(entryName: String, dex: ByteArray) {
             totalInflated += dex.size
-            val report = DexLite.analyze(dex)
+            val report = try {
+                DexLite.analyze(dex)
+            } catch (_: OutOfMemoryError) {
+                failedDex++
+                codeComplete = false
+                reasons += "DEX $entryName: OutOfMemoryError (not analyzed)"
+                return
+            }
             when (report.status) {
                 DexLite.Status.COMPLETE -> {
-                    dexReports.add(report)
+                    dexAccumulator.add(report)
                     inspectedDex++
                 }
                 DexLite.Status.LIMITED -> {
-                    dexReports.add(report)
+                    dexAccumulator.add(report)
                     inspectedDex++
                     limitedDex++
                     codeComplete = false
@@ -669,11 +685,14 @@ object ScanEngine {
                         declaredArchiveUncompressed =
                             if (declaredArchiveUncompressed > Long.MAX_VALUE - entry.uncompressedSize) Long.MAX_VALUE
                             else declaredArchiveUncompressed + entry.uncompressedSize
-                        if (declaredArchiveUncompressed > maxArchiveUncompressed ||
-                            SplitArchiveScanner.exceedsCompressionRatio(declaredArchiveUncompressed, fileLen)
-                        ) {
+                        if (SplitArchiveScanner.exceedsCompressionRatio(declaredArchiveUncompressed, fileLen)) {
                             codeComplete = false
                             reasons += "Archive exceeds safe zip-bomb limits"
+                            return true
+                        }
+                        if (declaredArchiveUncompressed > maxArchiveUncompressed) {
+                            codeComplete = false
+                            reasons += "Archive exceeds safe inspection limits"
                             return true
                         }
                     }
@@ -739,6 +758,10 @@ object ScanEngine {
                                 continue
                             }
                             processAnalyzedDex(entry.name, dex)
+                        } catch (error: OutOfMemoryError) {
+                            codeComplete = false
+                            failedDex++
+                            reasons += "DEX ${entry.name}: ${error.javaClass.simpleName} (not analyzed)"
                         } catch (error: Exception) {
                             codeComplete = false
                             failedDex++
@@ -770,7 +793,13 @@ object ScanEngine {
                 maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
                 maxTotalUncompressed = maxArchiveUncompressed
             )
-            val fileRawEncrypted = RawApkZipReader.openOrNull(file)?.use { it.hasAnyEncryptionIndicator() } == true
+            val precheckFailed = precheck.zipBomb || precheck.entryLimitExceeded || precheck.sizeLimitExceeded
+            val fileRawEncrypted = if (index == 0) {
+                baseRawEncrypted
+            } else {
+                !precheck.encrypted && !precheckFailed &&
+                    (RawApkZipReader.openOrNull(file)?.use { it.hasAnyEncryptionIndicator() } == true)
+            }
             val fileEncrypted = precheck.encrypted || fileRawEncrypted
             if (fileEncrypted) {
                 encryptionFlagDetected = true
@@ -783,7 +812,7 @@ object ScanEngine {
             if (precheck.zipBomb) {
                 if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
                     return PackageApkScanDetail(
-                        SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
+                        SplitArchiveScanner.zipBombResult(label, hashes.values.firstOrNull()),
                         inspected = true,
                         skippedFiles = skippedFiles,
                         apkHashes = hashes
@@ -791,6 +820,19 @@ object ScanEngine {
                 }
                 codeComplete = false
                 reasons += "Archive exceeds safe zip-bomb limits"
+                continue
+            }
+            if (precheck.entryLimitExceeded || precheck.sizeLimitExceeded) {
+                if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
+                    return PackageApkScanDetail(
+                        SplitArchiveScanner.notScannedResult(label, "archive exceeds safe inspection limits"),
+                        inspected = true,
+                        skippedFiles = skippedFiles,
+                        apkHashes = hashes
+                    )
+                }
+                codeComplete = false
+                reasons += "Archive exceeds safe inspection limits"
                 continue
             }
             if (fileEncrypted) {
@@ -811,6 +853,7 @@ object ScanEngine {
             var fallbackToRawOnEncryption = false
             try {
                 var fileArchiveZipBomb = false
+                var fileArchiveSizeLimit = false
                 ZipFile(file).use { zip ->
                     var entryCount = 0
                     var hasManifest = false
@@ -836,10 +879,12 @@ object ScanEngine {
                             declaredArchiveUncompressed =
                                 if (declaredArchiveUncompressed > Long.MAX_VALUE - e.size) Long.MAX_VALUE
                                 else declaredArchiveUncompressed + e.size
-                            if (declaredArchiveUncompressed > maxArchiveUncompressed ||
-                                SplitArchiveScanner.exceedsCompressionRatio(declaredArchiveUncompressed, fileLen)
-                            ) {
+                            if (SplitArchiveScanner.exceedsCompressionRatio(declaredArchiveUncompressed, fileLen)) {
                                 fileArchiveZipBomb = true
+                                break
+                            }
+                            if (declaredArchiveUncompressed > maxArchiveUncompressed) {
+                                fileArchiveSizeLimit = true
                                 break
                             }
                         }
@@ -850,7 +895,7 @@ object ScanEngine {
                             dexEntries.add(e)
                         }
                     }
-                    if (fileArchiveZipBomb) return@use
+                    if (fileArchiveZipBomb || fileArchiveSizeLimit) return@use
                     if (zipEntryLimitReached) {
                         if (!hasManifest && zip.getEntry("AndroidManifest.xml") != null) hasManifest = true
                         val seenDexNames = dexEntries.mapTo(HashSet()) { it.name }
@@ -903,7 +948,7 @@ object ScanEngine {
                             if (SplitArchiveScanner.exceedsCompressionRatio(e.size, effectiveComp)) {
                                 if (corruptAsNotScanned && !encryptionFlagDetected) {
                                     return PackageApkScanDetail(
-                                        SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
+                                        SplitArchiveScanner.zipBombResult(label, hashes.values.firstOrNull()),
                                         inspected = true,
                                         skippedFiles = skippedFiles,
                                         apkHashes = hashes
@@ -923,8 +968,13 @@ object ScanEngine {
                                 continue
                             }
                             try {
-                                val initCap = if (e.size in 112L..dexBudget) minOf(e.size.toInt(), 256 * 1024) else 256 * 1024
-                                val output = ByteArrayOutputStream(initCap)
+                                val remainingBudget = (aggregateBudget - totalInflated).coerceAtLeast(0L)
+                                val allowedBytes = minOf(dexBudget, remainingBudget).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                                val acc = ExactByteAccumulator(
+                                    maxBytes = allowedBytes,
+                                    expectedSize = e.size,
+                                    compressedSize = effectiveComp
+                                )
                                 var budgetExceeded = false
                                 var ratioExceeded = false
                                 zip.getInputStream(e).use { input ->
@@ -932,21 +982,20 @@ object ScanEngine {
                                     while (true) {
                                         val n = input.read(buffer)
                                         if (n < 0) break
-                                        val nextSize = output.size().toLong() + n
+                                        val nextSize = acc.bytesRead.toLong() + n
                                         if (SplitArchiveScanner.exceedsCompressionRatio(nextSize, effectiveComp)) {
                                             ratioExceeded = true
                                             break
                                         }
-                                        if (nextSize > dexBudget || nextSize > aggregateBudget - totalInflated) {
+                                        if (nextSize > allowedBytes.toLong() || !acc.append(buffer, 0, n)) {
                                             budgetExceeded = true
                                             break
                                         }
-                                        output.write(buffer, 0, n)
                                     }
                                 }
                                 if (ratioExceeded && corruptAsNotScanned && !encryptionFlagDetected) {
                                     return PackageApkScanDetail(
-                                        SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
+                                        SplitArchiveScanner.zipBombResult(label, hashes.values.firstOrNull()),
                                         inspected = true,
                                         skippedFiles = skippedFiles,
                                         apkHashes = hashes
@@ -959,8 +1008,13 @@ object ScanEngine {
                                     handledDexCount = dexIdx + 1
                                     continue
                                 }
-                                val dex = output.toByteArray()
+                                val dex = acc.takeExact()
                                 processAnalyzedDex(e.name, dex)
+                                handledDexCount = dexIdx + 1
+                            } catch (error: OutOfMemoryError) {
+                                codeComplete = false
+                                failedDex++
+                                reasons += "DEX ${e.name}: ${error.javaClass.simpleName} (not analyzed)"
                                 handledDexCount = dexIdx + 1
                             } catch (error: Exception) {
                                 if (HeuristicPolicy.isEncryptionZipException(error)) {
@@ -989,7 +1043,7 @@ object ScanEngine {
                 if (fileArchiveZipBomb) {
                     if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
                         return PackageApkScanDetail(
-                            SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits"),
+                            SplitArchiveScanner.zipBombResult(label, hashes.values.firstOrNull()),
                             inspected = true,
                             skippedFiles = skippedFiles,
                             apkHashes = hashes
@@ -997,6 +1051,19 @@ object ScanEngine {
                     }
                     codeComplete = false
                     reasons += "Archive exceeds safe zip-bomb limits"
+                    continue
+                }
+                if (fileArchiveSizeLimit) {
+                    if (!isSplit && corruptAsNotScanned && !encryptionFlagDetected) {
+                        return PackageApkScanDetail(
+                            SplitArchiveScanner.notScannedResult(label, "archive exceeds safe inspection limits"),
+                            inspected = true,
+                            skippedFiles = skippedFiles,
+                            apkHashes = hashes
+                        )
+                    }
+                    codeComplete = false
+                    reasons += "Archive exceeds safe inspection limits"
                     continue
                 }
             } catch (e: ZipException) {
@@ -1079,7 +1146,7 @@ object ScanEngine {
             inspectedDex = inspectedDex,
             failedDex = failedDex,
             unreadableSplitCount = unreadableSplitCount,
-            dexReports = dexReports,
+            preMergedDex = dexAccumulator.build(),
             isSideload = isSideload,
             initialReasons = reasons,
             encryptionFlagDetected = encryptionFlagDetected,
@@ -1121,12 +1188,13 @@ object ScanEngine {
         inspectedDex: Int,
         failedDex: Int,
         unreadableSplitCount: Int,
-        dexReports: List<DexLite.Report>,
+        dexReports: List<DexLite.Report> = emptyList(),
         isSideload: Boolean,
         initialReasons: List<String>,
         encryptionFlagDetected: Boolean = false,
         deceptiveDoubleExtension: Boolean = false,
-        unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult
+        unverifiedStoreFallback: (String, String?, ScanCoverage) -> ScanResult,
+        preMergedDex: DexLite.Report? = null
     ): PackageApkScanDetail {
         val reasons = initialReasons.toMutableList()
         var effectiveCodeComplete = codeComplete
@@ -1140,7 +1208,7 @@ object ScanEngine {
             effectiveCodeComplete = false
         }
 
-        val mergedDex = DexLite.mergeReports(dexReports)
+        val mergedDex = preMergedDex ?: DexLite.mergeReports(dexReports)
         val codeRefs = mergedDex.references
         val codeCalls = mergedDex.invoked
 
@@ -1454,13 +1522,13 @@ object ScanEngine {
             maxEntries = SplitArchiveScanner.MAX_INNER_ENTRIES,
             maxTotalUncompressed = maxTotalUncompressed
         )
-        if (!precheck.encrypted && (precheck.zipBomb || precheck.entryLimitExceeded)) {
+        if (!precheck.encrypted && (precheck.zipBomb || precheck.entryLimitExceeded || precheck.sizeLimitExceeded)) {
             val sha = hashFile(file)
             if (sha != null) {
                 maliciousMatchResult(label, sha, matchHash(sha))?.let { return it }
             }
             return when {
-                precheck.zipBomb -> SplitArchiveScanner.notScannedResult(label, "archive exceeds safe zip-bomb limits")
+                precheck.zipBomb -> SplitArchiveScanner.zipBombResult(label, sha)
                 else -> SplitArchiveScanner.notScannedResult(label, "archive exceeds safe inspection limits")
             }
         }
@@ -1480,7 +1548,8 @@ object ScanEngine {
             matchHash = matchHash,
             manifestProvider = manifestProvider,
             verifyOwnApk = verifyOwnApk,
-            encryptedManifestProvider = encryptedManifestProvider
+            encryptedManifestProvider = encryptedManifestProvider,
+            precomputedBasePrecheck = precheck
         ).result
     }
 }

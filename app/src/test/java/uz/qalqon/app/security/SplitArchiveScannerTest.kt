@@ -291,8 +291,10 @@ class SplitArchiveScannerTest {
                 maxTotalInflatedOverride = 512L * 1024L,
                 maxCompressionRatio = 5L
             )
+            assertEquals(Verdict.SUSPICIOUS, bombRes.verdict)
             assertEquals(ScanCoverage.NOT_ANALYZED, bombRes.coverage)
-            assertTrue(SplitArchiveScanner.isNotScannedReason(bombRes.primaryReason()))
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, bombRes.primaryReason())
+            assertEquals(ScanEngine.sha256(bombApks), bombRes.sha256)
             assertTrue(compressibleApk.isNotEmpty())
         } finally {
             dir.deleteRecursively()

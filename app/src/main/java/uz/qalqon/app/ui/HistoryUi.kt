@@ -10,6 +10,7 @@ import uz.qalqon.app.core.History
 import uz.qalqon.app.core.HistoryEventPolicy
 import uz.qalqon.app.security.AppVerdictStore
 import uz.qalqon.app.security.OfficialAppStores
+import java.lang.ref.WeakReference
 import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -20,6 +21,8 @@ private fun MainActivity.loadHistoryMetaOffMainThread(pkgs: Set<String>) {
     if (historyMetaLoading || pkgs.isEmpty()) return
     historyMetaLoading = true
     val context = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
     Thread({
         val pm = context.packageManager
         val storedByPkg = runCatching { AppVerdictStore.load(context).associateBy { it.pkg } }
@@ -68,13 +71,14 @@ private fun MainActivity.loadHistoryMetaOffMainThread(pkgs: Set<String>) {
                 }
             }
         }
-        runOnUiThread {
-            historyMetaLoading = false
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            historyMetaLoadedPkgs = historyMetaLoadedPkgs + pkgs
+        mainHandler.post {
+            val act = actRef.get() ?: return@post
+            act.historyMetaLoading = false
+            if (act.isFinishing || act.isDestroyed) return@post
+            act.historyMetaLoadedPkgs = act.historyMetaLoadedPkgs + pkgs
             if (resolved.isNotEmpty()) {
-                historyMetaCache = historyMetaCache + resolved
-                if (page == "history") render()
+                act.historyMetaCache = act.historyMetaCache + resolved
+                if (act.page == "history") act.render()
             }
         }
     }, "QALQON-HistoryMeta").start()

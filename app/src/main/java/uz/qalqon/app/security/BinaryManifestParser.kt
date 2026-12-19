@@ -23,8 +23,82 @@ internal object BinaryManifestParser {
 
     const val MAX_MANIFEST_BYTES = 2 * 1024 * 1024
     private const val MAX_STRING_COUNT = 100_000
+    internal const val MAX_DECODED_STRINGS = 16_384
+    internal const val MAX_TOTAL_DECODED_BYTES = MAX_MANIFEST_BYTES
     private const val MAX_CHUNKS = 20_000
     private const val MAX_ATTRS_PER_TAG = 256
+
+    private class StringPool(
+        private val bytes: ByteArray,
+        private val buf: ByteBuffer,
+        private val stringCount: Int,
+        private val offsetsStart: Int,
+        private val dataBase: Long,
+        private val chunkEnd: Long,
+        private val isUtf8: Boolean
+    ) {
+        private val decodedByOffset = HashMap<Long, String>()
+        private var totalDecodedBytes = 0L
+        var limitExceeded = false
+            private set
+
+        fun getOrNull(index: Int): String? {
+            if (limitExceeded || index < 0 || index >= stringCount) return null
+            val relOff = buf.getInt(offsetsStart + index * 4).toLong() and 0xFFFFFFFFL
+            decodedByOffset[relOff]?.let { return it }
+            val absPosLong = dataBase + relOff
+            if (absPosLong < dataBase || absPosLong >= chunkEnd) return ""
+            if (decodedByOffset.size >= MAX_DECODED_STRINGS) {
+                limitExceeded = true
+                return null
+            }
+            var pos = absPosLong.toInt()
+            val decoded = if (isUtf8) {
+                // Skip UTF-16 char length (1 or 2 bytes)
+                if (pos >= chunkEnd) "" else {
+                    val b0 = bytes[pos++].toInt() and 0xFF
+                    if ((b0 and 0x80) != 0 && pos < chunkEnd) pos++
+                    if (pos >= chunkEnd) "" else {
+                        val b1 = bytes[pos++].toInt() and 0xFF
+                        val byteLen = if ((b1 and 0x80) != 0) {
+                            if (pos >= chunkEnd) 0 else ((b1 and 0x7F) shl 8) or (bytes[pos++].toInt() and 0xFF)
+                        } else b1
+                        if (byteLen < 0 || pos.toLong() + byteLen > chunkEnd) ""
+                        else if (byteLen.toLong() > MAX_TOTAL_DECODED_BYTES - totalDecodedBytes) {
+                            limitExceeded = true
+                            return null
+                        } else {
+                            totalDecodedBytes += byteLen
+                            String(bytes, pos, byteLen, Charsets.UTF_8)
+                        }
+                    }
+                }
+            } else {
+                if (pos + 2 > chunkEnd) "" else {
+                    val u0 = buf.getShort(pos).toInt() and 0xFFFF
+                    pos += 2
+                    val charLen = if ((u0 and 0x8000) != 0) {
+                        if (pos + 2 > chunkEnd) 0 else {
+                            val u1 = buf.getShort(pos).toInt() and 0xFFFF
+                            pos += 2
+                            ((u0 and 0x7FFF) shl 16) or u1
+                        }
+                    } else u0
+                    val byteLen = charLen.toLong() * 2L
+                    if (charLen < 0 || pos.toLong() + byteLen > chunkEnd) ""
+                    else if (byteLen > MAX_TOTAL_DECODED_BYTES - totalDecodedBytes) {
+                        limitExceeded = true
+                        return null
+                    } else {
+                        totalDecodedBytes += byteLen
+                        String(bytes, pos, byteLen.toInt(), Charsets.UTF_16LE)
+                    }
+                }
+            }
+            decodedByOffset[relOff] = decoded
+            return decoded
+        }
+    }
 
     fun parse(bytes: ByteArray): ScanEngine.ApkManifestInfo? = runCatching {
         if (bytes.size < 8 || bytes.size > MAX_MANIFEST_BYTES) return null
@@ -36,7 +110,7 @@ internal object BinaryManifestParser {
             return null
         }
 
-        var strings: List<String> = emptyList()
+        var stringPool: StringPool? = null
         var resourceMap: IntArray = IntArray(0)
         var packageName: String? = null
         val permissions = LinkedHashSet<String>()
@@ -54,8 +128,8 @@ internal object BinaryManifestParser {
             }
             when (type) {
                 RES_STRING_POOL_TYPE -> {
-                    if (strings.isEmpty()) {
-                        strings = parseStringPool(bytes, buf, offset, chunkSize) ?: return null
+                    if (stringPool == null) {
+                        stringPool = createStringPool(bytes, buf, offset, chunkSize) ?: return null
                     }
                 }
                 RES_XML_RESOURCE_MAP_TYPE -> {
@@ -67,14 +141,20 @@ internal object BinaryManifestParser {
                     }
                 }
                 RES_XML_START_ELEMENT_TYPE -> {
-                    if (offset + 36 <= offset + chunkSize) {
+                    val pool = stringPool
+                    if (pool != null && offset + 36 <= offset + chunkSize) {
                         val nameIdx = buf.getInt(offset + 20)
                         val attrStart = buf.getShort(offset + 24).toInt() and 0xFFFF
                         val attrSize = buf.getShort(offset + 26).toInt() and 0xFFFF
                         val attrCount = buf.getShort(offset + 28).toInt() and 0xFFFF
-                        val tagName = strings.getOrNull(nameIdx)
+                        val tagName = pool.getOrNull(nameIdx)
+                        if (pool.limitExceeded) return null
+                        val relevantTag = tagName == "manifest" ||
+                            tagName == "uses-permission" ||
+                            tagName == "uses-permission-sdk-23" ||
+                            tagName == "service"
                         val attrsBase = offset + 16 + attrStart
-                        if (tagName != null && attrSize >= 20 && attrCount <= MAX_ATTRS_PER_TAG &&
+                        if (relevantTag && attrSize >= 20 && attrCount <= MAX_ATTRS_PER_TAG &&
                             attrsBase.toLong() + attrCount.toLong() * attrSize <= offset.toLong() + chunkSize
                         ) {
                             if (tagName == "manifest") sawManifestTag = true
@@ -84,30 +164,29 @@ internal object BinaryManifestParser {
                                 val rawValIdx = buf.getInt(aOff + 8)
                                 val valType = (buf.getInt(aOff + 12) ushr 24) and 0xFF
                                 val valData = buf.getInt(aOff + 16)
-                                val strVal = when {
-                                    rawValIdx >= 0 -> strings.getOrNull(rawValIdx)
-                                    valType == TYPE_STRING -> strings.getOrNull(valData)
-                                    else -> null
-                                } ?: continue
-                                val attrName = strings.getOrNull(attrNameIdx)
                                 val attrResId = if (attrNameIdx in resourceMap.indices) resourceMap[attrNameIdx] else 0
+                                val attrName = pool.getOrNull(attrNameIdx)
+                                if (pool.limitExceeded) return null
+                                val wantValue = when (tagName) {
+                                    "manifest" -> attrName == "package"
+                                    "uses-permission", "uses-permission-sdk-23" -> attrResId == ATTR_RES_NAME || attrName == "name"
+                                    "service" -> attrResId == ATTR_RES_PERMISSION || attrName == "permission"
+                                    else -> false
+                                }
+                                if (!wantValue) continue
+                                val strVal = when {
+                                    rawValIdx >= 0 -> pool.getOrNull(rawValIdx)
+                                    valType == TYPE_STRING -> pool.getOrNull(valData)
+                                    else -> null
+                                }
+                                if (pool.limitExceeded) return null
+                                if (strVal == null) continue
                                 when (tagName) {
-                                    "manifest" -> {
-                                        if (attrName == "package") {
-                                            packageName = strVal.trim().takeIf { it.isNotEmpty() }
-                                        }
-                                    }
-                                    "uses-permission", "uses-permission-sdk-23" -> {
-                                        if (attrResId == ATTR_RES_NAME || attrName == "name") {
-                                            strVal.trim().takeIf { it.isNotEmpty() }?.let { permissions.add(it) }
-                                        }
-                                    }
-                                    "service" -> {
-                                        if ((attrResId == ATTR_RES_PERMISSION || attrName == "permission") &&
-                                            strVal.trim() == ACCESSIBILITY_SERVICE_PERM
-                                        ) {
-                                            hasAccessibilityService = true
-                                        }
+                                    "manifest" -> packageName = strVal.trim().takeIf { it.isNotEmpty() }
+                                    "uses-permission", "uses-permission-sdk-23" ->
+                                        strVal.trim().takeIf { it.isNotEmpty() }?.let { permissions.add(it) }
+                                    "service" -> if (strVal.trim() == ACCESSIBILITY_SERVICE_PERM) {
+                                        hasAccessibilityService = true
                                     }
                                 }
                             }
@@ -126,7 +205,7 @@ internal object BinaryManifestParser {
         )
     }.getOrNull()
 
-    private fun parseStringPool(bytes: ByteArray, buf: ByteBuffer, offset: Int, chunkSize: Int): List<String>? {
+    private fun createStringPool(bytes: ByteArray, buf: ByteBuffer, offset: Int, chunkSize: Int): StringPool? {
         if (chunkSize < 28) return null
         val stringCount = buf.getInt(offset + 8)
         val flags = buf.getInt(offset + 16)
@@ -137,47 +216,14 @@ internal object BinaryManifestParser {
         val dataBase = offset.toLong() + stringsStart
         val chunkEnd = offset.toLong() + chunkSize
         if (dataBase < offsetsStart || dataBase > chunkEnd) return null
-        val isUtf8 = (flags and FLAG_UTF8) != 0
-        val out = ArrayList<String>(stringCount)
-        for (i in 0 until stringCount) {
-            val relOff = buf.getInt(offsetsStart + i * 4).toLong() and 0xFFFFFFFFL
-            var pos = (dataBase + relOff).toInt()
-            if (pos < dataBase || pos >= chunkEnd) {
-                out.add("")
-                continue
-            }
-            val decoded = if (isUtf8) {
-                // Skip UTF-16 char length (1 or 2 bytes)
-                if (pos >= chunkEnd) "" else {
-                    val b0 = bytes[pos++].toInt() and 0xFF
-                    if ((b0 and 0x80) != 0 && pos < chunkEnd) pos++
-                    if (pos >= chunkEnd) "" else {
-                        val b1 = bytes[pos++].toInt() and 0xFF
-                        val byteLen = if ((b1 and 0x80) != 0) {
-                            if (pos >= chunkEnd) 0 else ((b1 and 0x7F) shl 8) or (bytes[pos++].toInt() and 0xFF)
-                        } else b1
-                        if (byteLen < 0 || pos.toLong() + byteLen > chunkEnd) ""
-                        else String(bytes, pos, byteLen, Charsets.UTF_8)
-                    }
-                }
-            } else {
-                if (pos + 2 > chunkEnd) "" else {
-                    val u0 = buf.getShort(pos).toInt() and 0xFFFF
-                    pos += 2
-                    val charLen = if ((u0 and 0x8000) != 0) {
-                        if (pos + 2 > chunkEnd) 0 else {
-                            val u1 = buf.getShort(pos).toInt() and 0xFFFF
-                            pos += 2
-                            ((u0 and 0x7FFF) shl 16) or u1
-                        }
-                    } else u0
-                    val byteLen = charLen.toLong() * 2L
-                    if (charLen < 0 || pos.toLong() + byteLen > chunkEnd) ""
-                    else String(bytes, pos, byteLen.toInt(), Charsets.UTF_16LE)
-                }
-            }
-            out.add(decoded)
-        }
-        return out
+        return StringPool(
+            bytes = bytes,
+            buf = buf,
+            stringCount = stringCount,
+            offsetsStart = offsetsStart,
+            dataBase = dataBase,
+            chunkEnd = chunkEnd,
+            isUtf8 = (flags and FLAG_UTF8) != 0
+        )
     }
 }

@@ -10,14 +10,14 @@
 
 By tapping **Agree and continue** in QALQON (or by using the application), you agree to these Terms of Use and acknowledge the [Privacy Policy](PRIVACY_POLICY.md), [Third-Party Notices](THIRD_PARTY_NOTICES.md), and the applicable open-source software license ([LICENSE](LICENSE), GNU General Public License v3.0). If you do not agree, do not use the application.
 
-QALQON is an assistive Android security utility providing local static APK inspection, installed-app monitoring, a best-effort Accessibility installation guard, an offline **FUSION-3** AI phishing shield, and optional Quad9-backed DNS filtering. It is **not** a complete antivirus suite, a general-purpose VPN, or an absolute guarantee of device security.
+QALQON is an assistive Android security utility providing local static APK inspection, installed-app monitoring, a best-effort Accessibility installation guard, an offline **FUSION-5.3** AI phishing shield, and optional Quad9-backed DNS filtering. It is **not** a complete antivirus suite, a general-purpose VPN, or an absolute guarantee of device security.
 
 ---
 
 ## 2. How Protection Works and Its Limitations
 
 - **Offline Threat Databases:** QALQON compares APK unique digital file codes (SHA-256) against two built-in offline datasets: `builtin_hashes.txt` (derived from Droidware) and compressed `apk_hashes.jsonl.gz` (incorporating APK SHA-256 indicators courtesy of abuse.ch MalwareBazaar). Threat databases are updated exclusively through QALQON app releases.
-- **Offline AI Phishing Shield (`FUSION-3`):** The bundled ONNX Runtime **FUSION-3** model evaluates normalized domain names locally for Website Protection. Its predictions are probabilistic assistive assessments—false positives on legitimate domains or missed novel phishing sites can occur.
+- **Offline AI Phishing Shield (`FUSION-5.3`):** The bundled ONNX Runtime **FUSION-5.3** model evaluates normalized domain names locally for Website Protection. Its predictions are probabilistic assistive assessments—false positives on legitimate domains or missed novel phishing sites can occur.
 - **Static Checks & Official Stores:** Installs from recognised official app stores are assessed by file code only; apps from other sources may undergo additional manifest permission and bounded DEX bytecode pattern checks. Official store provenance does not prove an app is safe, and no hash match does not prove an APK is harmless.
 - **False Positives / Negatives:** Static heuristics may warn about legitimate software or miss novel threats. Some split APKs, oversized files (>180 MB for DEX inspection, >2 GB for hashing), or protected packages cannot be fully analysed.
 - **Installation & Browser Guard:** The optional Accessibility installation and browser address-bar guard is best-effort and operates only when you explicitly grant Android Accessibility access after reviewing the prominent warning disclosure. Android controls final installation authority, and QALQON can only prompt Android's standard system confirmation dialog for app removal.
@@ -58,7 +58,7 @@ Use QALQON only on devices and files you are authorised to inspect and in compli
   > Malware hash data courtesy of abuse.ch MalwareBazaar (https://bazaar.abuse.ch), provided in collaboration with Spamhaus Technology. Used with permission.  
   
   The MalwareBazaar dataset remains subject to the **abuse.ch Terms of Use**. It is **not** licensed as CC0, is **not** covered by GPL-3.0, and is distributed strictly inside official QALQON app releases rather than in any standalone public repository.
-- **Offline AI Phishing Model (`FUSION-3`) & Libraries:** The bundled **FUSION-3** training/runtime datasets (PhiUSIIL CC BY 4.0, Phishing.Database ACTIVE MIT, Majestic Million CC BY 3.0, Chrome UX Report CC BY 4.0, CERT Polska, Mozilla Public Suffix List MPL-2.0) and ONNX Runtime Android (MIT License) remain subject to their respective licenses and terms listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Offline AI Phishing Model (`FUSION-5.3`) & Libraries:** The bundled **FUSION-5.3** training/runtime datasets (PhiUSIIL CC BY 4.0, Phishing.Database ACTIVE MIT, Majestic Million CC BY 3.0, Chrome UX Report CC BY 4.0, CERT Polska, Mozilla Public Suffix List MPL-2.0) and ONNX Runtime Android (MIT License) remain subject to their respective licenses and terms listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - **Acknowledgments:** Special thanks to **APK Qo‘riqchi** for the installation cancellation idea.
 
 ---

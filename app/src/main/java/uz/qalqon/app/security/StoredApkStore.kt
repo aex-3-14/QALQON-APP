@@ -2,6 +2,7 @@ package uz.qalqon.app.security
 
 import android.content.Context
 import android.os.Environment
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -13,6 +14,10 @@ import java.io.File
 object StoredApkStore {
     private const val PREFS = "stored_apk_results"
     private const val MAX_ENTRIES = 1500
+    private const val LOAD_CACHE_TTL_MS = 10_000L
+    @Volatile private var cachedRaw: String? = null
+    @Volatile private var cachedEntries: List<Entry> = emptyList()
+    @Volatile private var cachedAtMs: Long = 0L
     data class Entry(val path: String, val packageName: String, val verdict: Verdict,
                      val reason: String, val size: Long, val modified: Long) {
         val filename: String get() = File(path).name
@@ -32,25 +37,47 @@ object StoredApkStore {
             !relative.substringBefore('/').equals("Android", ignoreCase = true)
     }.getOrDefault(false)
 
-    @Synchronized fun load(c: Context): List<Entry> = runCatching {
-        val array = JSONArray(prefs(c).getString("entries", "[]"))
-        (0 until minOf(array.length(), MAX_ENTRIES)).mapNotNull { i ->
-            runCatching {
-                val o = array.getJSONObject(i)
-                Entry(o.getString("path"), o.optString("package"),
-                    Verdict.valueOf(o.getString("verdict")), o.optString("reason"),
-                    o.getLong("size"), o.getLong("modified"))
-            }.getOrNull()
-        }.filter { isSharedApk(File(it.path)) }
-    }.getOrDefault(emptyList())
+    private fun serializeEntries(entries: List<Entry>, maxReasonLen: Int? = null): String {
+        val data = JSONArray()
+        for (entry in entries) {
+            val reason = if (maxReasonLen != null) entry.reason.take(maxReasonLen) else entry.reason
+            data.put(JSONObject().put("path", entry.path).put("package", entry.packageName)
+                .put("verdict", entry.verdict.name).put("reason", reason)
+                .put("size", entry.size).put("modified", entry.modified))
+        }
+        return data.toString()
+    }
+
+    @Synchronized fun load(c: Context): List<Entry> {
+        val raw = prefs(c).getString("entries", "[]") ?: "[]"
+        val now = SystemClock.elapsedRealtime()
+        val prevRaw = cachedRaw
+        if ((raw === prevRaw || raw == prevRaw) && now - cachedAtMs in 0L..LOAD_CACHE_TTL_MS) {
+            return cachedEntries
+        }
+        val parsed = runCatching {
+            val array = JSONArray(raw)
+            (0 until minOf(array.length(), MAX_ENTRIES)).mapNotNull { i ->
+                runCatching {
+                    val o = array.getJSONObject(i)
+                    Entry(o.getString("path"), o.optString("package"),
+                        Verdict.valueOf(o.getString("verdict")), o.optString("reason"),
+                        o.getLong("size"), o.getLong("modified"))
+                }.getOrNull()
+            }.filter { isSharedApk(File(it.path)) }
+        }.getOrDefault(emptyList())
+        cachedRaw = raw
+        cachedEntries = parsed
+        cachedAtMs = now
+        return parsed
+    }
 
     @Synchronized fun add(c: Context, batch: List<Entry>) {
         if (batch.isEmpty()) return
         val merged = LinkedHashMap<String, Entry>()
         for (entry in load(c)) merged[entry.path] = entry
         for (entry in batch) if (isSharedApk(File(entry.path))) merged[entry.path] = entry
-        val data = JSONArray()
-        merged.values.asSequence().sortedWith(
+        val saved = merged.values.asSequence().sortedWith(
             compareBy<Entry> { entry ->
                 when {
                     entry.verdict == Verdict.MALICIOUS -> 0
@@ -60,20 +87,24 @@ object StoredApkStore {
                 }
             }.thenByDescending { it.modified }.thenBy { it.path }
         )
-            .take(MAX_ENTRIES).forEach { entry ->
-                data.put(JSONObject().put("path", entry.path).put("package", entry.packageName)
-                    .put("verdict", entry.verdict.name).put("reason", entry.reason.take(240))
-                    .put("size", entry.size).put("modified", entry.modified))
-            }
-        prefs(c).edit().putString("entries", data.toString()).apply()
+            .take(MAX_ENTRIES)
+            .map { it.copy(reason = it.reason.take(240)) }
+            .toList()
+        val raw = serializeEntries(saved)
+        prefs(c).edit().putString("entries", raw).apply()
+        cachedRaw = raw
+        cachedEntries = saved
+        cachedAtMs = SystemClock.elapsedRealtime()
     }
 
     @Synchronized fun remove(c: Context, path: String) {
-        val data = JSONArray()
-        for (entry in load(c).filter { it.path != path })
-            data.put(JSONObject().put("path", entry.path).put("package", entry.packageName)
-                .put("verdict", entry.verdict.name).put("reason", entry.reason)
-                .put("size", entry.size).put("modified", entry.modified))
-        prefs(c).edit().putString("entries", data.toString()).apply()
+        val current = load(c)
+        val remaining = current.filter { it.path != path }
+        if (remaining.size == current.size) return
+        val raw = serializeEntries(remaining)
+        prefs(c).edit().putString("entries", raw).apply()
+        cachedRaw = raw
+        cachedEntries = remaining
+        cachedAtMs = SystemClock.elapsedRealtime()
     }
 }

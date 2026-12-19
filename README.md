@@ -1,13 +1,13 @@
-# QALQON (`uz.qalqon.security`, v1.0.6be Beta-Experimental)
+# QALQON (`uz.qalqon.security`, v1.0.7be Beta-Experimental)
 
 > **Public Beta — Source-Code-Only Transparency Release (Not Buildable Out of the Box)**
 >
 > This repository is a **clean, source-code-only public beta release** published for security review and transparency. **It is NOT buildable or runnable with full runtime protection out of the box** because private datasets, model weights, internal build/verification scripts, and the Gradle wrapper binary are intentionally excluded:
 > - **Excluded MalwareBazaar dataset:** `app/src/main/assets/apk_hashes.jsonl.gz` is omitted per abuse.ch MalwareBazaar distribution terms (distributed exclusively inside compiled QALQON releases).
-> - **Excluded offline AI model (`FUSION-3`):** The entire `app/src/main/assets/ai_model/` directory (`model_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `brands.json`, `token_priors.json.gz`, `suffix_priors.json.gz`, `infra_taxonomy.json`, `metadata.json`, `thresholds.json`, `local_blocklist.json.gz`) is private and omitted from the public repository.
+> - **Excluded offline AI model (`FUSION-5.3`):** The entire `app/src/main/assets/ai_model/` directory (`fusion5_3_compact_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `brands.json`, `token_priors.json.gz`, `suffix_priors.json.gz`, `infra_taxonomy.json`, `infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`, `metadata.json`, `thresholds.json`, `local_blocklist.json.gz`) is private and omitted from the public repository.
 > - **Excluded tooling & Gradle wrapper binary:** Internal verification scripts, ML/index tooling, and `gradle/wrapper/gradle-wrapper.jar` (along with wrapper scripts) are excluded.
 > - **Included dataset:** `app/src/main/assets/builtin_hashes.txt` (**124,685** deduplicated SHA-256 hashes from Droidware V2, **CC BY 4.0**) is included.
-> - **Local asset placement & build toolchain notes:** If assembling a private local build, `apk_hashes.jsonl.gz` would be placed at `app/src/main/assets/apk_hashes.jsonl.gz` and the FUSION-3 bundle under `app/src/main/assets/ai_model/`. The Gradle configuration targets **Java 17 bytecode** (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`, ABIs `arm64-v8a` and `armeabi-v7a`), while **Gradle 8.13** (specified in `gradle/wrapper/gradle-wrapper.properties`, with `gradle-wrapper.jar` omitted) **requires JDK 21** to run.
+> - **Local asset placement & build toolchain notes:** If assembling a private local build, `apk_hashes.jsonl.gz` would be placed at `app/src/main/assets/apk_hashes.jsonl.gz` and the FUSION-5.3 bundle under `app/src/main/assets/ai_model/`. The Gradle configuration targets **Java 17 bytecode** (`compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`, ABIs `arm64-v8a` and `armeabi-v7a`), while **Gradle 8.13** (specified in `gradle/wrapper/gradle-wrapper.properties`, with `gradle-wrapper.jar` omitted) **requires JDK 21** to run.
 
 **QALQON** is a single-module, Kotlin-based, privacy-first Android security utility designed to help everyday users—especially elderly users—avoid malicious APKs, risky unknown-source app installations, and phishing websites. QALQON runs with **zero user accounts, zero ads, and zero analytics/telemetry**, performs all APK inspection and AI phishing scoring **strictly on-device**, and supports **four languages**: Uzbek (Latin), Uzbek (Cyrillic), Russian, and English.
 
@@ -24,8 +24,8 @@
   - `core/` — `Prefs` (`qalqon_preferences`, `legal_version >= 5`), `History` / `HistoryEventPolicy` (100-event ring buffer, never records domain names), `DebugLog` (2 × 256 KiB rotating logs), `LocalText`, `LegalContent`, `Words`.
   - `updates/` — `ThreatStore`, `CompactHashIndex`, `HashFileCodec`, `ThreatUpdater`, `AllowlistUpdater`, `AppAllowlistUpdater`, `AllowlistCodec`, `AppAllowlistCodec`.
   - `security/` — `ScanEngine`, `DeviceScanner`, `SplitArchiveScanner`, `BinaryManifestParser`, `DexLite`, `HeuristicPolicy`, `OfficialAppStores`, `InstallGuardService`, `AccessibilityScopePolicy`, `SystemInstallerPolicy`, `InstallerScreenPolicy`, `BrowserUrlPolicy`, `BlockNotice`, `BrowserWarningNotice`, `ManualScanWorker`, `BackgroundScanJob` (`AppScanWorker`), `PostInstallQueue`, `PackageMonitor`, `PackageAddedReceiver`, `PackageRemovedReceiver`, `BootReceiver`, `PackageScanJob`, `PauseControl`, `ProtectionStatus`, `ShieldPolicy`, `ScanCache`, `AppVerdictStore`, `StoredApkStore`, `StorageApkCursor`, `ScanMemoryGuard`, `ScanProgressTracker`, `GuardTileService`, `Notifier`.
-  - `vpn/` — `Quad9VpnService`, `PacketCodec`, `TcpResetPacket`, `ResolverBypassRoutes`, `BrowserDnsPolicy`, `DomainSessionPolicy`, `BrowserPackages`, `MessengerPackages`, `ProtectedPackages`, `TrustedMessengerDns`, `Quad9Tls` (`Quad9TlsPool`), `Quad9Doh`, `Quad9Endpoints`, `SystemDnsResolver`, `DnsResponseCache`, `UnderlyingNetwork`, `PrivateDnsStatus`.
-  - `ai/` — `AiPhishingStore`, `PhishingDomainClassifier`, `DomainFeatureExtractor`, `InfraFeatureExtractor`, `BrandAndLureAnalyzer`, `Fusion2Encoders`, `MarkovBinaryIndex`, `PslParser`, `ModelJsonReader`, `PhishingModelTypes`.
+  - `vpn/` — `Quad9VpnService`, `AdvancedTunnel`, `BrowserFlowPolicy`, `VpnRetryPolicy`, `PacketCodec`, `TcpResetPacket`, `ResolverBypassRoutes`, `BrowserDnsPolicy`, `DomainSessionPolicy`, `BrowserPackages`, `MessengerPackages`, `ProtectedPackages`, `TrustedMessengerDns`, `Quad9Tls` (`Quad9TlsPool`), `Quad9Doh`, `Quad9Endpoints`, `SystemDnsResolver`, `DnsResponseCache`, `UnderlyingNetwork`, `PrivateDnsStatus`.
+  - `ai/` — `AiPhishingStore`, `PhishingDomainClassifier`, `Fusion53Policy`, `DomainFeatureExtractor`, `InfraFeatureExtractor`, `BrandAndLureAnalyzer`, `Fusion2Encoders`, `MarkovBinaryIndex`, `PslParser`, `ModelJsonReader`, `PhishingModelTypes`.
 - **Debug vs. Release Compile-Time Separation:** Debug-only tooling (`DebugMenuUi`, `DebugDiagnosticsRunner`, `AiReloadProfiler`) resides exclusively in `app/src/debug/` and `app/src/testDebug/`, while `app/src/release/` supplies compile-time no-op hooks (`DebugMenuBridge`, `DebugDiagnosticsHooks`, `AiReloadProfilerHooks`, `DebugLogVariant`, `VpnDenialLogger`) verified by `app/src/testRelease/java/uz/qalqon/app/ReleaseDebugExclusionTest.kt`. Release builds disable `logcat`, omit domain-name logging, and expose no log viewer/export UI.
 - **Bounded Network Surface:** `android:usesCleartextTraffic="false"`, `android:allowBackup="false"`, and `data_extraction_rules.xml` disable cleartext HTTP and backups. QALQON uses Quad9 or physical-network system DNS and downloads two optional allowlists from `raw.githubusercontent.com/aex-3-14/QALQON-Allowlist`. Advanced mode also opens protected sockets directly to the destinations requested by selected apps.
 
@@ -69,7 +69,8 @@ Select **Regular** or **Advanced** under **Web protection** on the Home screen o
 
 Browser caches may outlive the address cache. Pages may fail after a restart or network change. Shared IPs and unrecognized flows can still permit connections. The relay does not decrypt HTTPS. Advanced requires a selected supported browser. A relay initialization or I/O failure triggers a return to Regular if possible.
 
-**Building the relay** — The ZIP includes `app/libs/relay.aar` for arm64-v8a and armeabi-v7a. Gradle uses this file directly. To regenerate it, run `sh vpn-engine/build-android.sh` with Go 1.26.4, JDK 21, `ANDROID_HOME` set to SDK 36 and `ANDROID_NDK_HOME` set to NDK r27d. The script runs the relay tests first. Use Gradle 8.13 with Android SDK 36 and Build Tools 35.0.0 to run `gradle :app:assembleDebug` or `gradle :app:testDebugUnitTest --tests 'uz.qalqon.app.vpn.*'`.
+- **Building the relay** — The repository includes `app/libs/relay.aar` for `arm64-v8a` and `armeabi-v7a`. Gradle uses this file directly. To regenerate it (including the `1.0.7be` buffer-pooling and memory-limit updates in `vpn-engine/engine.go`), run `sh vpn-engine/build-android.sh` with Go 1.26.4+, JDK 21, `ANDROID_HOME` set to SDK 36 and `ANDROID_NDK_HOME` set to NDK r27d. The script runs `go test ./...` first. Use Gradle 8.13 with Android SDK 36 and Build Tools 35.0.0 to run `gradle :app:assembleDebug` or `gradle :app:testDebugUnitTest --tests 'uz.qalqon.app.vpn.*'`.
+- **Always-On VPN & Bounded Retry (`AndroidManifest.xml`, `VpnRetryPolicy.kt`):** `Quad9VpnService` declares `SUPPORTS_ALWAYS_ON = true` so Android can bring up protection automatically after boot when Always-on VPN is enabled in system settings. Temporary offline/unreachable preflight failures use bounded retry backoff and wake up cleanly on connectivity changes rather than looping indefinitely.
 
 - **Regular mode host routes:** Binds `10.88.0.2/32` (DNS `10.88.0.1/32`) and `fd88::2/128` (DNS `fd88::1/128`) without installing a default route (`0.0.0.0/0` or `::/0`). Applies `addAllowedApplication` only to installed supported browsers (`BrowserPackages`, 21), messengers (`MessengerPackages`, 27), and optional `AppAllowlistUpdater` entries (minus self and user exclusions).
 - **Resolver Bypass Sinks & No TCP 53 Proxy:** Captures `/32` and `/128` sink routes for 16 public resolver IPs (Quad9, AdGuard, OpenDNS, NextDNS), returning stateless TCP RST / ICMP Port Unreachable. Google (`8.8.8.8`/`8.8.4.4`) and Cloudflare (`1.1.1.1`/`1.0.0.1`) are intentionally omitted so Telegram fallback DNS/DoH continues working. Canary domains (`use-application-dns.net`, `_dns.resolver.arpa`, `mask.icloud.com`, `mask-h2.icloud.com`) and TCP packets to virtual DNS `10.88.0.1`/`fd88::1` receive `NXDOMAIN` or TCP RST.
@@ -81,11 +82,11 @@ Browser caches may outlive the address cache. Pages may fail after a restart or 
 - **VPN app categories** — `browser-allowlist.txt` and `messenger-allowlist.txt` have independent snapshots, ETags, validation, and retry clocks. Built-in roles take precedence. A new name in both feeds receives browser protection. Keys are trimmed and case-insensitive. Android calls retain the installed package spelling. **App exclusions** shows both categories and **Quad9 for messengers** shows messengers only. Sync preserves exclusions and individual choices, including when an app temporarily disappears.
 - **Remote Allowlists (`AllowlistUpdater.kt`, `AppAllowlistUpdater.kt`):** Sync every 12 hours over HTTPS (`HttpsURLConnection`, `Proxy.NO_PROXY`, no redirects, ETag `If-None-Match`, `AtomicFile`, strict syntax validation) from `raw.githubusercontent.com/aex-3-14/QALQON-Allowlist`. Integrity relies on system TLS and strict codec parsing (no remote cryptographic signatures or certificate pinning).
 
-### 5. Offline FUSION-3 AI Phishing Shield (`ai/`)
+### 5. Offline FUSION-5.3 AI Phishing Shield (`ai/`)
 
-- **5-Tensor ONNX Pipeline (`PhishingDomainClassifier.kt`):** Evaluates normalized FQDNs (defang, IDN/Punycode, NFKD skeleton, transliteration, leetspeak + ICANN/Private PSL split via `PslParser`) through `model_int8.ort` on ONNX Runtime (`1.23.2`): `structure` (`Float32[1, 141]`), `text` (`Float32[1, 65536]`), `body_text` (`Float32[1, 32768]`), `char_ids` (`Int64[1, 80]`), and `infra_features` (`Float32[1, 22]` via `InfraFeatureExtractor` and `infra_taxonomy.json`), using memory-mapped `QMK1` `markov_tables.bin` and `192` brand profiles (`85` Uzbekistan + `107` global). `model_int8.ort` is packaged uncompressed (`androidResources.noCompress` includes `"gz"`, `"bin"`, and `"ort"` in `app/build.gradle.kts`) so `AiPhishingStore.openMappedBundledAsset` can map it read-only via `FileChannel.map` directly into `OrtSession` alongside 3-lane parallel feature-table initialization.
-- **Integrity, Lifecycle & Sensitivity Profiles (`AiPhishingStore.kt`, `SensitivityLabel.kt`):** Verifies `model_int8.ort` byte length and constant-time SHA-256 against `metadata.json` and runs warmup inference on startup (`lazyLoad = false`), skipping duplicate SHA-256 and warmup checks on subsequent mapped reloads once verified. Automatically offloads heavy weights after `360 s` idle, `30 s` after screen-off (`SCREEN_OFF_OFFLOAD_MS`, cancelled immediately if the screen wakes up), `MainActivity.onStop` (when VPN is off), VPN stop, or memory trim while keeping the `4,096`-entry LRU cache intact.
-- **Thresholds & Fail-Open Safety:** Exposes three UI profiles (`Minimal` = `0.8815`, `Balanced` = `0.6735`, `Strict` = `0.4466`; VPN DNS queries are floored at `VPN_EXTREME_THRESHOLD = 0.76`). Missing or corrupt AI assets transition `AiPhishingStore` to sticky `Status.UNAVAILABLE` (fail-open for non-blocklisted VPN DNS).
+- **5-Tensor ONNX Pipeline (`PhishingDomainClassifier.kt`, `Fusion53Policy.kt`):** Evaluates normalized FQDNs (defang, IDN/Punycode, NFKD skeleton, transliteration, leetspeak + ICANN/Private PSL split via `PslParser`) through `fusion5_3_compact_int8.ort` on ONNX Runtime (`1.23.2`): `structure` (`Float32[1, 141]`), `text` (`Float32[1, 65536]`), `body_text` (`Float32[1, 32768]`), `char_ids` (`Int64[1, 80]`), and `infra_features` (`Float32[1, 22]` via `InfraFeatureExtractor` with `infra_features[1]` synced from `infra_taxonomy_v5_3.json`), using memory-mapped `QMK1` `markov_tables.bin` and policy/brand profiles (`brands.json`, `uzbekistan_brands_v5_3.yaml`, `onelink_allowlist_v5_3.json`). `fusion5_3_compact_int8.ort` is packaged uncompressed (`androidResources.noCompress` includes `"gz"`, `"bin"`, and `"ort"` in `app/build.gradle.kts`) so `AiPhishingStore.openMappedBundledAsset` can map it read-only via `FileChannel.map` directly into `OrtSession` alongside 3-lane parallel feature-table initialization.
+- **Integrity, Lifecycle & Sensitivity Profiles (`AiPhishingStore.kt`, `SensitivityLabel.kt`):** Verifies `fusion5_3_compact_int8.ort` byte length and constant-time SHA-256 against `metadata.json` and runs warmup inference on demand (`lazyLoad = true`), reusing a cached read-only `MappedByteBuffer` per asset and skipping duplicate SHA-256 and warmup checks on subsequent mapped reloads once verified. On the TUN reader thread, `BrowserDnsPolicy.decide()` calls `quickCheckDns(..., inferOnMiss = false)` so uncached eligible DNS misses hand off cleanly to `packetWorkers` for blocking ONNX scoring before forwarding upstream (bounded 2-workspace zero-copy direct `OnnxTensor` pool). Automatically offloads heavy weights after `360 s` idle, `30 s` after screen-off (`SCREEN_OFF_OFFLOAD_MS`, cancelled immediately if the screen wakes up), `MainActivity.onStop` (when VPN is off), VPN stop, or memory trim while keeping the `4,096`-entry LRU cache intact.
+- **Thresholds & Fail-Open Safety:** Exposes three UI profiles (`Minimal` = `0.8774`, `Balanced` = `0.8200`, `Strict` = `0.7729`; VPN DNS queries are floored at `VPN_EXTREME_THRESHOLD = 0.76`). Missing or corrupt AI assets transition `AiPhishingStore` to sticky `Status.UNAVAILABLE` (fail-open for non-blocklisted VPN DNS).
 
 ### 6. Anti-Tapjacking, Pause & Controls (`ui/`, `core/`)
 
@@ -113,7 +114,7 @@ Browser caches may outlive the address cache. Pages may fail after a restart or 
 
 ## Beta Release Status & Known Limitations
 
-- **Source-Code-Only Repository:** Because `apk_hashes.jsonl.gz` (MalwareBazaar) and `app/src/main/assets/ai_model/` (`FUSION-3`) are excluded, this public repository cannot be compiled/run as a complete release out of the box. In compiled builds where AI assets are absent, `AiPhishingStore` fails open (`Status.UNAVAILABLE`).
+- **Source-Code-Only Repository:** Because `apk_hashes.jsonl.gz` (MalwareBazaar) and `app/src/main/assets/ai_model/` (`FUSION-5.3`) are excluded, this public repository cannot be compiled/run as a complete release out of the box. In compiled builds where AI assets are absent, `AiPhishingStore` fails open (`Status.UNAVAILABLE`).
 - **Static Screening Only:** Offline hash lookup and bounded manifest/DEX inspection cannot detect purely server-side payloads fetched at runtime; absence of a hash match is not proof of safety.
 - **Best-Effort Accessibility Guard:** `InstallGuardService` relies on Android Accessibility events and OEM installer/browser view IDs; rapid user taps or OEM-customized installers can bypass dismissal, and Android retains final install authority.
 - **DNS-Only VPN Scope & Edge Cases:**
@@ -122,7 +123,7 @@ Browser caches may outlive the address cache. Pages may fail after a restart or 
   - On API `< 29` (lacking `getConnectionOwnerUid`), messengers cannot use Offline-AI-only System DNS and are excluded unless Quad9 for messengers is enabled (without `TrustedMessengerDns` exemptions).
   - When a valid `dns-allowlist.txt` snapshot exists, allowlisted domains bypass AI checks in `BrowserDnsPolicy` and `InstallGuardService` even when strict `browserAllowlist` mode is off; remote allowlists rely on system TLS and strict codec validation without remote cryptographic signatures or certificate pinning.
   - Only one Android VPN can run at a time, and Android Strict Private DNS conflicts with local DNS VPN routing.
-- **Unverified Items in Static Source Review:** Internal neural architecture/training provenance of `model_int8.ort` (beyond file metadata/schemas), physical multi-OEM runtime latency/Accessibility view-ID compatibility (MIUI, OneUI, ColorOS, etc.), and live availability/governance of external Quad9 and GitHub allowlist endpoints cannot be verified from source alone.
+- **Unverified Items in Static Source Review:** Internal neural architecture/training provenance of `fusion5_3_compact_int8.ort` (beyond file metadata/schemas), physical multi-OEM runtime latency/Accessibility view-ID compatibility (MIUI, OneUI, ColorOS, etc.), and live availability/governance of external Quad9 and GitHub allowlist endpoints cannot be verified from source alone.
 
 ---
 
@@ -132,25 +133,28 @@ Browser caches may outlive the address cache. Pages may fail after a restart or 
 .
 ├── app/
 │   ├── build.gradle.kts                 # uz.qalqon.security, SDK 26..36, Java 17 target, noCompress gz/bin/ort, R8 minify/shrink
+│   ├── libs/relay.aar                   # Prebuilt gVisor relay for arm64-v8a & armeabi-v7a (see vpn-engine/)
 │   ├── proguard-rules.pro               # Keep rules for WorkManager workers, enums & ONNX Runtime JNI
 │   └── src/
 │       ├── debug/java/uz/qalqon/app/    # Debug-only diagnostics, profiler & menu UI
 │       ├── main/
 │       │   ├── AndroidManifest.xml
 │       │   ├── assets/
-│       │   │   └── builtin_hashes.txt   # Droidware V2 malicious SHA-256 list (124,685 hashes, CC BY 4.0)
+│       │   │   ├── builtin_hashes.txt   # Droidware V2 malicious SHA-256 list (124,685 hashes, sorted, CC BY 4.0)
+│       │   │   └── vpn-licenses.txt     # Third-party licenses for the gVisor relay
 │       │   ├── java/uz/qalqon/app/
-│       │   │   ├── ai/                  # FUSION-3 ONNX Runtime classifier, encoders & offload store
+│       │   │   ├── ai/                  # FUSION-5.3 ONNX Runtime classifier, encoders & offload store
 │       │   │   ├── core/                # Prefs, History, DebugLog, Words, LocalText, LegalContent
 │       │   │   ├── security/            # ScanEngine, DeviceScanner, DexLite, InstallGuardService, etc.
 │       │   │   ├── ui/                  # MainActivity, UiKit, AppIcons, SettingsUi, etc.
 │       │   │   ├── updates/             # CompactHashIndex, ThreatStore, ThreatUpdater, Allowlist*
-│       │   │   └── vpn/                 # Quad9VpnService, PacketCodec, Quad9Tls, Quad9Doh, etc.
+│       │   │   └── vpn/                 # Quad9VpnService, AdvancedTunnel, VpnRetryPolicy, PacketCodec, etc.
 │       │   └── res/                     # Adaptive icons, strings, styles, accessibility & backup XML
 │       ├── release/java/uz/qalqon/app/  # Compile-time no-op stubs excluding debug features
 │       ├── test/java/uz/qalqon/app/     # JUnit 4 unit tests across ai, core, security, ui, updates, vpn
 │       ├── testDebug/java/uz/qalqon/app/# Debug-variant unit tests
 │       └── testRelease/java/uz/qalqon/app/ # ReleaseDebugExclusionTest
+├── vpn-engine/                          # Go/gVisor relay source, tests & build-android.sh
 ├── gradle/wrapper/gradle-wrapper.properties # Gradle 8.13 config (requires JDK 21; wrapper JAR omitted)
 ├── build.gradle.kts
 ├── settings.gradle.kts
@@ -178,4 +182,4 @@ Browser caches may outlive the address cache. Pages may fail after a restart or 
 
 **Copyright (C) 2026 Shoxjahon (`aex-3-14`)**
 
-QALQON's application source code is licensed under the **GNU General Public License v3.0 (GPL-3.0)** (see [LICENSE](LICENSE)). Included `app/src/main/assets/builtin_hashes.txt` (Droidware V2) is licensed under **CC BY 4.0**; excluded compiled-release datasets (`apk_hashes.jsonl.gz` from abuse.ch MalwareBazaar and `ai_model/` FUSION-3 artifacts) and third-party libraries remain governed by their own respective terms and licenses documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+QALQON's application source code is licensed under the **GNU General Public License v3.0 (GPL-3.0)** (see [LICENSE](LICENSE)). Included `app/src/main/assets/builtin_hashes.txt` (Droidware V2) is licensed under **CC BY 4.0**; excluded compiled-release datasets (`apk_hashes.jsonl.gz` from abuse.ch MalwareBazaar and `ai_model/` FUSION-5.3 artifacts) and third-party libraries remain governed by their own respective terms and licenses documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

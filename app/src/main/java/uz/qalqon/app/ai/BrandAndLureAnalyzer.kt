@@ -36,7 +36,8 @@ internal class BrandAndLureAnalyzer private constructor(
         val officialDomains: Set<String>,
         val charMask: Long,
         val excludeSubstr: List<String>,
-        val brandName: String
+        val brandName: String,
+        val entryAliases: Set<String>
     )
 
     data class NormalizedDomain(
@@ -77,6 +78,13 @@ internal class BrandAndLureAnalyzer private constructor(
         val mixedScriptLabelCount: Int,
         val xLeetspeakNearBrandOrLure: Boolean
     )
+
+    internal fun isOfficialDomain(host: String, psl: PslParser.ParsedDomain): Boolean {
+        if (host.isEmpty()) return false
+        if (psl.registeredDomain in allOfficialDomains) return true
+        if (!psl.isPrivateSuffix && psl.icannRegisteredDomain in allOfficialDomains) return true
+        return allOfficialDomains.any { d -> host == d || host.endsWith(".$d") }
+    }
 
     private fun isOfficialForEntry(
         entry: BrandEntry,
@@ -330,7 +338,7 @@ internal class BrandAndLureAnalyzer private constructor(
                     val allowedD = if (minOf(tokLen, aLen) < 6) 1 else 2
                     if (abs(tokLen - aLen) > allowedD) continue
                     for (fa in bucket) {
-                        if (tok == fa.alias) continue
+                        if (tok in fa.entryAliases) continue
                         if (fa.excludeSubstr.isNotEmpty() && fa.excludeSubstr.any { ex -> ex in tok }) continue
                         if (java.lang.Long.bitCount(tokMask and fa.charMask.inv()) > allowedD ||
                             java.lang.Long.bitCount(fa.charMask and tokMask.inv()) > allowedD
@@ -576,7 +584,12 @@ internal class BrandAndLureAnalyzer private constructor(
             "account", "accounts", "members", "register", "tracking", "delivery", "shipping",
             "exchange", "transfer", "platform", "business", "personal", "security", "download",
             "feedback", "checkout", "redirect", "calendar", "contacts", "messages", "settings",
-            "identity", "internal", "external"
+            "identity", "internal", "external",
+            "maktab", "million", "parkway", "tickets", "ticket", "plus", "berlin",
+            "express", "osaka", "planet", "matrix", "airways", "sumo", "united",
+            "unicef", "customs", "notariat", "notaris",
+            "budget", "gitlab", "import", "logger", "packet", "switch",
+            "texnopark", "widget", "widgets"
         )
 
         private val UZ_LURE_TERMS = setOf(
@@ -1097,11 +1110,6 @@ internal class BrandAndLureAnalyzer private constructor(
 
         fun load(input: InputStream): BrandAndLureAnalyzer {
             val entries = ArrayList<BrandEntry>(160)
-            val allOfficial = HashSet<String>(320)
-            val tokenToEntries = HashMap<String, ArrayList<BrandEntry>>(512)
-            val substrAliasToEntries = HashMap<String, ArrayList<BrandEntry>>(320)
-            val substrAliases = HashSet<String>(320)
-            val fuzzyByLen = HashMap<Int, ArrayList<FuzzyAlias>>(24)
             var idxCounter = 0
 
             ModelJsonReader.openAutoDecompress(input).use { stream ->
@@ -1111,31 +1119,137 @@ internal class BrandAndLureAnalyzer private constructor(
                         "uzbekistan_brands", "global_brands" -> {
                             val isUz = section == "uzbekistan_brands"
                             reader.readArray {
-                                val entry = readBrand(reader, idxCounter++, isUz)
-                                entries.add(entry)
-                                allOfficial.addAll(entry.officialDomains)
-                                for (alias in entry.aliases) {
-                                    tokenToEntries.getOrPut(alias) { ArrayList(2) }.add(entry)
-                                    if (!entry.boundaryOnly && alias !in entry.boundaryAliases && alias.length > 3) {
-                                        substrAliasToEntries.getOrPut(alias) { ArrayList(2) }.add(entry)
-                                        substrAliases.add(alias)
-                                    }
-                                    if (alias.length >= 4) {
-                                        fuzzyByLen.getOrPut(alias.length) { ArrayList(16) }.add(
-                                            FuzzyAlias(
-                                                alias = alias,
-                                                isUz = isUz,
-                                                officialDomains = entry.officialDomains,
-                                                charMask = charBitmask(alias),
-                                                excludeSubstr = entry.excludeSubstr,
-                                                brandName = entry.name
-                                            )
-                                        )
+                                entries.add(readBrand(reader, idxCounter++, isUz))
+                            }
+                        }
+                        else -> reader.skipValue()
+                    }
+                }
+            }
+            return buildFromEntries(entries)
+        }
+
+        fun loadYaml(input: InputStream): BrandAndLureAnalyzer {
+            val entries = ArrayList<BrandEntry>(200)
+            var idxCounter = 0
+            var currentIsUz: Boolean? = null
+
+            var name: String? = null
+            var aliases: List<String> = emptyList()
+            var domains: Set<String> = emptySet()
+            var boundaryOnly = false
+            var boundaryAliases: Set<String> = emptySet()
+            var excludeSubstr: List<String> = emptyList()
+
+            fun flushCurrent() {
+                val n = name ?: return
+                val isUz = currentIsUz ?: return
+                entries.add(
+                    BrandEntry(
+                        idx = idxCounter++,
+                        name = n,
+                        aliases = aliases,
+                        officialDomains = domains,
+                        isUz = isUz,
+                        boundaryOnly = boundaryOnly,
+                        boundaryAliases = boundaryAliases,
+                        excludeSubstr = excludeSubstr
+                    )
+                )
+                name = null
+                aliases = emptyList()
+                domains = emptySet()
+                boundaryOnly = false
+                boundaryAliases = emptySet()
+                excludeSubstr = emptyList()
+            }
+
+            input.bufferedReader(Charsets.UTF_8).use { br ->
+                var rawLine = br.readLine()
+                while (rawLine != null) {
+                    val trimmed = rawLine.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                        when {
+                            trimmed == "uzbekistan_brands:" -> {
+                                flushCurrent()
+                                currentIsUz = true
+                            }
+                            trimmed == "global_brands:" -> {
+                                flushCurrent()
+                                currentIsUz = false
+                            }
+                            trimmed.startsWith("- name:") -> {
+                                flushCurrent()
+                                name = unquoteYamlScalar(trimmed.removePrefix("- name:").trim()).lowercase(Locale.ROOT)
+                            }
+                            name != null -> {
+                                val colon = trimmed.indexOf(':')
+                                if (colon > 0) {
+                                    val field = trimmed.substring(0, colon).trim()
+                                    val value = trimmed.substring(colon + 1).trim()
+                                    when (field) {
+                                        "aliases" -> aliases = parseInlineYamlList(value)
+                                        "official_domains" -> domains = parseInlineYamlList(value).toHashSet()
+                                        "boundary_only" -> boundaryOnly = value.equals("true", ignoreCase = true)
+                                        "boundary_aliases" -> boundaryAliases = parseInlineYamlList(value).toHashSet()
+                                        "exclude_substr" -> excludeSubstr = parseInlineYamlList(value)
                                     }
                                 }
                             }
                         }
-                        else -> reader.skipValue()
+                    }
+                    rawLine = br.readLine()
+                }
+                flushCurrent()
+            }
+            check(entries.isNotEmpty()) { "No brand entries loaded from YAML" }
+            return buildFromEntries(entries)
+        }
+
+        private fun unquoteYamlScalar(s: String): String {
+            if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith('\'') && s.endsWith('\'')))) {
+                return s.substring(1, s.length - 1).trim()
+            }
+            return s.trim()
+        }
+
+        private fun parseInlineYamlList(raw: String): List<String> {
+            val trimmed = raw.trim()
+            if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return emptyList()
+            return ModelJsonReader(trimmed.byteInputStream(Charsets.UTF_8))
+                .readStringList()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() }
+        }
+
+        private fun buildFromEntries(entries: List<BrandEntry>): BrandAndLureAnalyzer {
+            val allOfficial = HashSet<String>(320)
+            val tokenToEntries = HashMap<String, ArrayList<BrandEntry>>(512)
+            val substrAliasToEntries = HashMap<String, ArrayList<BrandEntry>>(320)
+            val substrAliases = HashSet<String>(320)
+            val fuzzyByLen = HashMap<Int, ArrayList<FuzzyAlias>>(24)
+
+            for (entry in entries) {
+                allOfficial.addAll(entry.officialDomains)
+                val entryAliasSet = entry.aliases.toHashSet()
+                for (alias in entry.aliases) {
+                    tokenToEntries.getOrPut(alias) { ArrayList(2) }.add(entry)
+                    if (!entry.boundaryOnly && alias !in entry.boundaryAliases && alias.length > 3) {
+                        substrAliasToEntries.getOrPut(alias) { ArrayList(2) }.add(entry)
+                        substrAliases.add(alias)
+                    }
+                    if (alias.length >= 4) {
+                        fuzzyByLen.getOrPut(alias.length) { ArrayList(16) }.add(
+                            FuzzyAlias(
+                                alias = alias,
+                                isUz = entry.isUz,
+                                officialDomains = entry.officialDomains,
+                                charMask = charBitmask(alias),
+                                excludeSubstr = entry.excludeSubstr,
+                                brandName = entry.name,
+                                entryAliases = entryAliasSet
+                            )
+                        )
                     }
                 }
             }

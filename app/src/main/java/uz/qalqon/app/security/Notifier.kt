@@ -58,9 +58,13 @@ object Notifier {
         val background = uz.qalqon.app.core.Prefs.backgroundScan(c)
         val status = ProtectionStatus.inspect(c, live, live)
         val level = status.level
+        val vpnWaiting = !paused &&
+            uz.qalqon.app.core.Prefs.vpnAllowed(c) &&
+            uz.qalqon.app.vpn.Quad9VpnService.isWaitingForNetwork
         val websiteDown = !paused && level != ShieldPolicy.Level.RED &&
             uz.qalqon.app.core.Prefs.vpnWasEnabled(c) &&
-            !uz.qalqon.app.vpn.Quad9VpnService.isRunning
+            !uz.qalqon.app.vpn.Quad9VpnService.isRunning &&
+            !vpnWaiting
         val message = if (level == ShieldPolicy.Level.RED) when (uz.qalqon.app.core.Prefs.language(c)) {
             "ru" -> "Обнаружена угроза! Проверьте вредоносные приложения"
             "uzc" -> "Хавф аниқланди! Зарарли иловаларни текширинг"
@@ -116,7 +120,7 @@ object Notifier {
             "en" -> "Protection status"
             else -> "Himoya holati"
         }
-        val signature = "$lang|$websiteDown|$title|$message"
+        val signature = "$lang|$websiteDown|$vpnWaiting|$title|$message"
         if (signature == lastStatusSignature) return
         val click = PendingIntent.getActivity(c, 77, Intent(c, MainActivity::class.java).apply {
             if (websiteDown) putExtra("qalqon_destination", "dns")

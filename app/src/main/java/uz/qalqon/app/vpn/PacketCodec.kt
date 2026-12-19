@@ -9,11 +9,18 @@ object PacketCodec {
     private val dns6 = byteArrayOf(0xfd.toByte(), 0x88.toByte(), 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 1)
 
+    private fun matchesAt(bytes: ByteArray, offset: Int, target: ByteArray): Boolean {
+        for (i in target.indices) {
+            if (bytes[offset + i] != target[i]) return false
+        }
+        return true
+    }
+
     fun isVirtualDnsDestination(bytes: ByteArray, size: Int): Boolean {
         if (size < 20 || size > bytes.size) return false
         return when ((bytes[0].toInt() and 0xff) ushr 4) {
-            4 -> bytes.copyOfRange(16, 20).contentEquals(dns4)
-            6 -> size >= 40 && bytes.copyOfRange(24, 40).contentEquals(dns6)
+            4 -> matchesAt(bytes, 16, dns4)
+            6 -> size >= 40 && matchesAt(bytes, 24, dns6)
             else -> false
         }
     }
@@ -36,18 +43,18 @@ object PacketCodec {
                 ipLength = u16(bytes, 2)
                 if (ipLength < header + 8 || ipLength > size ||
                     (u16(bytes, 6) and 0x3fff) != 0 || u8(bytes, 9) != 17) return null
+                if (!matchesAt(bytes, 16, dns4)) return null
                 src = bytes.copyOfRange(12, 16)
                 dst = bytes.copyOfRange(16, 20)
-                if (!dst.contentEquals(dns4)) return null
             }
             6 -> {
                 header = 40
                 if (size < 48 || u8(bytes, 6) != 17) return null // no extension headers
                 ipLength = 40 + u16(bytes, 4)
                 if (ipLength < 48 || ipLength > size) return null
+                if (!matchesAt(bytes, 24, dns6)) return null
                 src = bytes.copyOfRange(8, 24)
                 dst = bytes.copyOfRange(24, 40)
-                if (!dst.contentEquals(dns6)) return null
             }
             else -> return null
         }

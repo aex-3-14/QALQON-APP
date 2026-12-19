@@ -188,7 +188,7 @@ class MarkovBinaryIndexParityTest {
                 }
             }
         }
-        assertEquals(204_286, totalKeys)
+        assertEquals(218_045, totalKeys)
     }
 
     @Test
@@ -341,7 +341,7 @@ class MarkovBinaryIndexParityTest {
             assertFalse(classifier.isWeightsLoaded)
             val a1 = classifier.assess("payme-uz-verify.top")
             assertNotNull(a1)
-            assertEquals(0.999994, a1!!.probability, 1e-4)
+            assertEquals(0.999956, a1!!.probability, 1e-4)
             assertTrue(classifier.isWeightsLoaded)
 
             classifier.offload()
@@ -349,7 +349,7 @@ class MarkovBinaryIndexParityTest {
 
             val a2 = classifier.assess("wikipedia.org")
             assertNotNull(a2)
-            assertEquals(0.002314, a2!!.probability, 1e-4)
+            assertEquals(0.121046, a2!!.probability, 1e-4)
             assertTrue(classifier.isWeightsLoaded)
         } finally {
             classifier.offload()

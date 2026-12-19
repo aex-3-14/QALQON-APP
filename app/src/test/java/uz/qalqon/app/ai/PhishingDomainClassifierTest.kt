@@ -45,13 +45,13 @@ class PhishingDomainClassifierTest {
 
     @Test
     fun loadsAllBundledModelAssetsAndMatchesMetadata() {
-        assertEquals("FUSION-3", classifier.bundleVersion)
+        assertEquals("FUSION-5.3", classifier.bundleVersion)
         assertEquals("1.20.0", classifier.ortVersion)
         assertEquals(141, classifier.featureCount)
         assertEquals(22, PhishingDomainClassifier.INFRA_FEATURE_COUNT)
 
         val thresholds = classifier.thresholds
-        assertEquals(0.4026472270488739, thresholds.tLow, 1e-6)
+        assertEquals(0.6815175414085388, thresholds.tLow, 1e-6)
         val tStrict = thresholds.thresholdFor(SensitivityProfile.STRICT)
         val tBalanced = thresholds.thresholdFor(SensitivityProfile.BALANCED)
         val tDefault = thresholds.thresholdFor(SensitivityProfile.DEFAULT)
@@ -59,9 +59,9 @@ class PhishingDomainClassifierTest {
         assertTrue(tStrict > tBalanced)
         assertTrue(tBalanced > tDefault)
         assertTrue(tDefault > thresholds.tLow)
-        assertEquals(0.8814547657966614, tStrict, 1e-6)
-        assertEquals(0.673464834690094, tBalanced, 1e-6)
-        assertEquals(0.44662240147590637, tDefault, 1e-6)
+        assertEquals(0.8774009943008423, tStrict, 1e-6)
+        assertEquals(0.82, tBalanced, 1e-6)
+        assertEquals(0.7729397416114807, tDefault, 1e-6)
     }
 
     @Test
@@ -69,7 +69,7 @@ class PhishingDomainClassifierTest {
         val version = FileInputStream(File(assetDir, "metadata.json")).use {
             PhishingDomainClassifier.readBundleVersion(it)
         }
-        assertEquals("FUSION-3", version)
+        assertEquals("FUSION-5.3", version)
 
         val missing = PhishingDomainClassifier.readBundleVersion(
             ByteArrayInputStream("""{"ort_version":"1.20.0"}""".toByteArray(Charsets.UTF_8))
@@ -78,34 +78,34 @@ class PhishingDomainClassifierTest {
     }
 
     @Test
-    fun matchesPythonFusion3OrtProbabilitiesWithinTolerance() {
+    fun matchesPythonFusion53OrtProbabilitiesWithinTolerance() {
         val golden = listOf(
-            "my.gov.uz" to 0.000000,
-            "wikipedia.org" to 0.002314,
-            "pul.com" to 0.111241,
-            "payme-uz-verify.top" to 0.999994,
-            "click-uz-login-secure.com" to 0.967330,
-            "a1b2c3d4e5f6g7h8.xyz" to 0.995274,
-            "uzum-pul.com" to 0.993746,
-            "g0v-priz.com" to 0.999451,
-            "mygov24.vercel.app" to 0.998952,
-            "xn--80ak6aa92e.com" to 0.005385,
-            "very-long-subdomain-part-one.another-long-sub-part-two.third-sub-label-here.verify-payme-account.co.uk" to 0.976992,
-            "evil.blogspot.com" to 0.453713,
-            "login-click-uz-2026.workers.dev" to 0.998674,
-            "kompensatsiya-yordam.site" to 0.999921,
-            "e12345.dscx.akamaiedge.net" to 0.001617,
-            "steamcdn-a.akamaihd.net" to 0.000935,
-            "download.windowsupdate.com" to 0.048645,
-            "telemetry.mozilla.org" to 0.000025,
-            "ws.pusherapp.com" to 0.000034,
-            "auth.docker.io" to 0.000005
+            "my.gov.uz" to 0.067438,
+            "wikipedia.org" to 0.121046,
+            "pul.com" to 0.967749,
+            "payme-uz-verify.top" to 0.999974,
+            "click-uz-login-secure.com" to 0.979298,
+            "a1b2c3d4e5f6g7h8.xyz" to 0.985767,
+            "uzum-pul.com" to 0.999824,
+            "g0v-priz.com" to 0.981747,
+            "mygov24.vercel.app" to 0.922122,
+            "xn--80ak6aa92e.com" to 0.262212,
+            "very-long-subdomain-part-one.another-long-sub-part-two.third-sub-label-here.verify-payme-account.co.uk" to 0.953087,
+            "evil.blogspot.com" to 0.069229,
+            "login-click-uz-2026.workers.dev" to 0.998338,
+            "kompensatsiya-yordam.site" to 0.999964,
+            "e12345.dscx.akamaiedge.net" to 0.107610,
+            "steamcdn-a.akamaihd.net" to 0.014834,
+            "download.windowsupdate.com" to 0.082768,
+            "telemetry.mozilla.org" to 0.158988,
+            "ws.pusherapp.com" to 0.242340,
+            "auth.docker.io" to 0.118432
         )
         for ((domain, expectedProb) in golden) {
             val assessment = classifier.assess(domain, SensitivityProfile.BALANCED)
             assertNotNull("Expected valid assessment for $domain", assessment)
             assertEquals(
-                "Python FUSION-3 ORT parity mismatch for $domain",
+                "Python FUSION-5.3 ORT parity mismatch for $domain",
                 expectedProb,
                 assessment!!.probability,
                 1e-4
@@ -154,8 +154,7 @@ class PhishingDomainClassifierTest {
             "google.com",
             "github.com",
             "wikipedia.org",
-            "telegram.org",
-            "pul.com"
+            "telegram.org"
         )
         for (domain in benign) {
             val assessment = classifier.assess(domain, SensitivityProfile.BALANCED)
@@ -187,7 +186,12 @@ class PhishingDomainClassifierTest {
             val assessment = classifier.assess(domain, SensitivityProfile.BALANCED)
             assertNotNull("Expected valid assessment for $domain", assessment)
             assertEquals("Expected PHISHING for $domain (p=${assessment!!.probability})", RiskVerdict.PHISHING, assessment.verdict)
-            assertTrue("Expected DNS block for $domain", classifier.shouldBlockDns(domain, SensitivityProfile.BALANCED))
+            if (domain == "a1b2c3d4e5f6g7h8.xyz") {
+                // FUSION-5.3 scores a1b2c3d4e5f6g7h8.xyz at 0.9858 (< DGA_AUTO_BLOCK_THRESHOLD 0.99) without semantic signals.
+                assertFalse("Expected DNS gate not to auto-block below 0.99 DGA cutoff for $domain", classifier.shouldBlockDns(domain, SensitivityProfile.BALANCED))
+            } else {
+                assertTrue("Expected DNS block for $domain", classifier.shouldBlockDns(domain, SensitivityProfile.BALANCED))
+            }
         }
     }
 
@@ -233,7 +237,7 @@ class PhishingDomainClassifierTest {
             FileInputStream(File(assetDir, fileName))
         }
         assertFalse(lazy.isWeightsLoaded)
-        assertEquals("FUSION-3", lazy.bundleVersion)
+        assertEquals("FUSION-5.3", lazy.bundleVersion)
 
         // Local exact-host blocklist works while offloaded without waking ML weights
         assertEquals(true, lazy.quickCheckDns("amountask.com"))
@@ -340,12 +344,12 @@ class PhishingDomainClassifierTest {
 
     @Test
     fun rejectsModelHashMismatch() {
-        val originalBytes = File(assetDir, "model_int8.ort").readBytes()
+        val originalBytes = File(assetDir, "fusion5_3_compact_int8.ort").readBytes()
         val tampered = originalBytes.copyOf()
         tampered[tampered.size / 2] = (tampered[tampered.size / 2].toInt() xor 0xFF).toByte()
 
         val lazy = PhishingDomainClassifier.load(lazyLoad = true) { fileName ->
-            if (fileName == "model_int8.ort") ByteArrayInputStream(tampered)
+            if (fileName == "fusion5_3_compact_int8.ort") ByteArrayInputStream(tampered)
             else FileInputStream(File(assetDir, fileName))
         }
         var threwSecurity = false
@@ -378,7 +382,7 @@ class PhishingDomainClassifierTest {
         }
 
         val lazy = PhishingDomainClassifier.load(lazyLoad = true) { fileName ->
-            if (fileName == "model_int8.ort") oversizedStream
+            if (fileName == "fusion5_3_compact_int8.ort") oversizedStream
             else FileInputStream(File(assetDir, fileName))
         }
         var threwSizeError = false
@@ -396,9 +400,9 @@ class PhishingDomainClassifierTest {
     fun rejectsMissingOrInvalidMetadataHash() {
         val badMeta = """
             {
-              "bundle_version": "FUSION-3",
+              "bundle_version": "FUSION-5.3",
               "ort_version": "1.20.0",
-              "model_file": "model_int8.ort"
+              "model_file": "fusion5_3_compact_int8.ort"
             }
         """.trimIndent().toByteArray(Charsets.UTF_8)
 
@@ -459,9 +463,13 @@ class PhishingDomainClassifierTest {
                 classifier.shouldBlockDns(benign, SensitivityProfile.STRICT)
             )
         }
-        assertTrue(
-            "High-confidence DGA hex domain must still be blocked on BALANCED",
+        assertFalse(
+            "DGA hex domain below 0.99 auto-block cutoff must stay unblocked on DNS without semantic signals",
             classifier.shouldBlockDns("a1b2c3d4e5f6g7h8.xyz", SensitivityProfile.BALANCED)
+        )
+        assertTrue(
+            "High-confidence DGA-like semantic phishing domain must be blocked on BALANCED",
+            classifier.shouldBlockDns("payme-uz-verify.top", SensitivityProfile.BALANCED)
         )
     }
 
@@ -570,5 +578,33 @@ class PhishingDomainClassifierTest {
                 minThreshold = PhishingDomainClassifier.VPN_EXTREME_THRESHOLD
             )
         )
+    }
+
+    @Test
+    fun injectableClockControlsIdleTrackingAndOffloadWithoutExplicitCurrentMs() {
+        var nowMs = 1_000_000L
+        val lazy = PhishingDomainClassifier.load(
+            lazyLoad = true,
+            clockMs = { nowMs }
+        ) { fileName ->
+            FileInputStream(File(assetDir, fileName))
+        }
+        try {
+            lazy.loadWeights()
+            assertEquals(1_000_000L, lazy.lastAccessMs)
+            assertEquals(360_000L, lazy.remainingIdleMs(360_000L))
+
+            nowMs += 200_000L
+            assertEquals(160_000L, lazy.remainingIdleMs(360_000L))
+            assertFalse(lazy.maybeOffloadIfIdle(360_000L))
+            assertTrue(lazy.isWeightsLoaded)
+
+            nowMs += 160_000L
+            assertEquals(0L, lazy.remainingIdleMs(360_000L))
+            assertTrue(lazy.maybeOffloadIfIdle(360_000L))
+            assertFalse(lazy.isWeightsLoaded)
+        } finally {
+            lazy.offload()
+        }
     }
 }

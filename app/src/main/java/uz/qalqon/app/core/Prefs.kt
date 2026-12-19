@@ -43,10 +43,25 @@ object Prefs {
     fun isPaused(c: Context) = System.currentTimeMillis() < pauseUntil(c)
     fun autoUpdates(c: Context) = p(c).getBoolean("auto_updates", true)
     fun setAutoUpdates(c: Context, yes: Boolean) = p(c).edit().putBoolean("auto_updates", yes).apply()
-    private fun readPackageSet(prefs: SharedPreferences, key: String): Set<String> {
-        val raw = prefs.getString(key, "").orEmpty()
+    private class PackageSetCache(@Volatile var raw: String = "", @Volatile var parsed: Set<String> = emptySet())
+    private val excludedAppsCache = PackageSetCache()
+    private val includedMessengersCache = PackageSetCache()
+
+    private fun parsePackageSet(raw: String): Set<String> {
         if (raw.isEmpty()) return emptySet()
         return raw.split(',').map(::packageKey).filter { PACKAGE_NAME_REGEX.matches(it) }.toSet()
+    }
+
+    private fun readPackageSet(prefs: SharedPreferences, key: String, cache: PackageSetCache? = null): Set<String> {
+        val raw = prefs.getString(key, "").orEmpty()
+        if (raw.isEmpty()) return emptySet()
+        if (cache != null && cache.raw == raw) return cache.parsed
+        val parsed = parsePackageSet(raw)
+        if (cache != null) {
+            cache.raw = raw
+            cache.parsed = parsed
+        }
+        return parsed
     }
 
     internal fun readQuad9ForMessengers(prefs: SharedPreferences): Boolean =
@@ -60,10 +75,10 @@ object Prefs {
     }
 
     internal fun readVpnExcludedApps(prefs: SharedPreferences): Set<String> =
-        readPackageSet(prefs, "vpn_exclusions")
+        readPackageSet(prefs, "vpn_exclusions", excludedAppsCache)
 
     internal fun readVpnIncludedMessengers(prefs: SharedPreferences): Set<String> =
-        readPackageSet(prefs, "vpn_included_messengers")
+        readPackageSet(prefs, "vpn_included_messengers", includedMessengersCache)
 
     fun vpnExcludedApps(c: Context): Set<String> = readVpnExcludedApps(p(c))
 

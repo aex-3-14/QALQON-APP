@@ -216,6 +216,7 @@ class ManualScanWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, par
     }
     override fun doWork(): Result {
         if (uz.qalqon.app.core.Prefs.isPaused(applicationContext)) return Result.failure()
+        val scanStartMs = android.os.SystemClock.elapsedRealtime()
         DebugLog.info(applicationContext, "Scan", "Manual device scan started")
         try {
             // Foreground is preferred for continuing outside the Activity, but a
@@ -297,7 +298,13 @@ class ManualScanWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, par
                     .putInt("skipped", summary.skipped)
                     .commit()
             }
-            DebugLog.info(context, "Scan", "Manual scan completed: ${summary.checked} APKs, ${summary.warnings} warnings (${summary.unverifiedSourceCount} unverified-source apps), ${summary.skipped} skipped")
+            val elapsedMs = (android.os.SystemClock.elapsedRealtime() - scanStartMs).coerceAtLeast(0L)
+            val storagePerm = DeviceScanner.hasFilePermission(context)
+            DebugLog.info(
+                context,
+                "Scan",
+                "Manual scan completed: ${summary.checked} APKs (mode=$mode, installed=${summary.installedChecked}, files=${summary.fileApksChecked}, shared=${summary.sharedStorageIncluded}, storagePerm=$storagePerm, elapsed=${elapsedMs}ms), ${summary.warnings} warnings (${summary.unverifiedSourceCount} unverified-source apps), ${summary.skipped} skipped"
+            )
             DebugDiagnosticsHooks.logScanFindings(context, summary.issues)
             History.append(context, when (mode) {
                 MODE_FILES -> "Stored APK scan"

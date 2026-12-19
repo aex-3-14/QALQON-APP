@@ -3,16 +3,20 @@ package uz.qalqon.app.vpn
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -345,6 +349,65 @@ class Quad9TlsTest {
     }
 
     @Test
+    fun coalesceDeadlineResetsOnLiveReleaseProgressToAvoidPairedSockets() {
+        val opened = AtomicInteger()
+        val pool = Quad9TlsPool(
+            maxTotal = 2,
+            maxIdle = 2,
+            connectCoalesceWaitMs = 120L,
+            maxAcquireWaitMs = 2_000L,
+            warmIdleThresholdMs = 350L
+        ) {
+            Quad9Tls(
+                openSocket = {
+                    opened.incrementAndGet()
+                    TestSocket(framed + framed + framed + framed + framed)
+                },
+                authenticate = { it },
+                requestDoh = { error("Unexpected fallback") },
+                log = { _, _, _ -> }
+            )
+        }
+        try {
+            val first = requireNotNull(pool.acquire())
+            assertArrayEquals(answer, first.request(query))
+            pool.release(first)
+
+            // Hold first socket for 60ms (< 120ms coalesce), while w1 and w2 both start at t=0.
+            // Whichever waiter gets `first` holds it for another 90ms (< 120ms, total 150ms > 120ms).
+            // Resetting coalesceDeadline on the t=60ms live release keeps the second waiter on `first`.
+            val lease1 = requireNotNull(pool.acquire())
+            val bothStarted = CountDownLatch(2)
+            val holderFinishedFirst = CountDownLatch(1)
+            val task = {
+                bothStarted.countDown()
+                val c = requireNotNull(pool.acquire())
+                try {
+                    if (holderFinishedFirst.count > 0) {
+                        Thread.sleep(90)
+                        holderFinishedFirst.countDown()
+                    }
+                    c
+                } finally {
+                    pool.release(c)
+                }
+            }
+            val w1 = FutureTask(task)
+            val w2 = FutureTask(task)
+            Thread(w1).apply { isDaemon = true; start() }
+            Thread(w2).apply { isDaemon = true; start() }
+            assertTrue(bothStarted.await(1, TimeUnit.SECONDS))
+            Thread.sleep(60)
+            pool.release(lease1)
+            assertTrue(w1.get(2, TimeUnit.SECONDS) === first)
+            assertTrue(w2.get(2, TimeUnit.SECONDS) === first)
+            assertEquals(1, opened.get())
+        } finally {
+            pool.closeAll()
+        }
+    }
+
+    @Test
     fun warmPoolCanStillExpandAndFailedCreationReleasesReservation() {
         val attempts = AtomicInteger()
         val pool = Quad9TlsPool(connectCoalesceWaitMs = 20, maxAcquireWaitMs = 500) {
@@ -444,6 +507,167 @@ class Quad9TlsTest {
         } finally {
             pool.closeAll()
         }
+    }
+
+    @Test
+    fun hardEnetunreachSkipsRemainingFamilyCandidatesAndDohAndLogsAccurateMessage() {
+        Quad9Endpoints.resetForTest()
+        Quad9Endpoints.onNetworkChanged(hasIpv6 = true)
+        Quad9Endpoints.noteSuccess("9.9.9.9") // Orders IPv4 ahead of IPv6: 9.9.9.9, 149.112.112.112, 2620:fe::fe, 2620:fe::9
+        val attempts = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        var dohCalls = 0
+        val client = Quad9Tls(
+            openSocket = {
+                object : TestSocket(ByteArray(0)) {
+                    override fun connect(endpoint: SocketAddress, timeout: Int) {
+                        val ip = requireNotNull((endpoint as InetSocketAddress).address.hostAddress)
+                        attempts.add(ip)
+                        throw SocketException("failed: ENETUNREACH (Network is unreachable)")
+                    }
+                }
+            },
+            authenticate = { it },
+            requestDoh = {
+                dohCalls++
+                null
+            },
+            log = { _, msg, _ -> logs.add(msg) }
+        )
+        try {
+            val result = client.requestDetailed(query)
+            assertNull(result.response)
+            assertTrue(result.networkUnreachable)
+            assertFalse(result.canceled)
+            assertEquals(
+                listOf("9.9.9.9", InetAddress.getByName("2620:fe::fe").hostAddress),
+                attempts
+            )
+            assertEquals(0, dohCalls)
+            assertFalse(client.isPreferringHttps())
+            assertTrue(logs.none { it.contains("using IPv4 fallback") })
+            assertTrue(logs.any { it == "Upstream 2620:fe::fe unreachable" })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun ipv6FailureLogsIpv4FallbackWhenIpv4RemainsAvailable() {
+        Quad9Endpoints.resetForTest()
+        Quad9Endpoints.onNetworkChanged(hasIpv6 = true) // IPv6 first: 2620:fe::fe, 2620:fe::9, 9.9.9.9, 149.112.112.112
+        val attempts = mutableListOf<String>()
+        val logs = mutableListOf<String>()
+        val client = Quad9Tls(
+            openSocket = {
+                object : TestSocket(framed) {
+                    override fun connect(endpoint: SocketAddress, timeout: Int) {
+                        val ip = requireNotNull((endpoint as InetSocketAddress).address.hostAddress)
+                        attempts.add(ip)
+                        if (ip.contains(':')) throw SocketException("ENETUNREACH")
+                    }
+                }
+            },
+            authenticate = { it },
+            requestDoh = { error("DoH should not be needed") },
+            log = { _, msg, _ -> logs.add(msg) }
+        )
+        try {
+            val result = client.requestDetailed(query)
+            assertArrayEquals(answer, result.response)
+            assertFalse(result.networkUnreachable)
+            assertEquals(
+                listOf(InetAddress.getByName("2620:fe::fe").hostAddress, "9.9.9.9"),
+                attempts
+            )
+            assertTrue(logs.any { it == "IPv6 upstream unavailable; using IPv4 fallback" })
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun timeoutFallsBackToDohOnceWithoutDuplicateDohInSameCall() {
+        val attempts = mutableListOf<String>()
+        var dohCalls = 0
+        val client = Quad9Tls(
+            openSocket = {
+                object : TestSocket(ByteArray(0)) {
+                    override fun connect(endpoint: SocketAddress, timeout: Int) {
+                        attempts.add(requireNotNull((endpoint as InetSocketAddress).address.hostAddress))
+                        throw SocketTimeoutException("connect timed out")
+                    }
+                }
+            },
+            authenticate = { it },
+            requestDoh = {
+                dohCalls++
+                null
+            },
+            log = { _, _, _ -> }
+        )
+        try {
+            // First call: tries both IPv4 DoT candidates then falls back to DoH once (sets preferHttps).
+            val first = client.requestDetailed(query)
+            assertNull(first.response)
+            assertFalse(first.networkUnreachable)
+            assertEquals(listOf("9.9.9.9", "149.112.112.112"), attempts)
+            assertEquals(1, dohCalls)
+            assertTrue(client.isPreferringHttps())
+
+            // Second call: preferHttps is true, tries DoH once, retries DoT, must NOT invoke DoH a second time.
+            attempts.clear()
+            dohCalls = 0
+            val second = client.requestDetailed(query)
+            assertNull(second.response)
+            assertFalse(second.networkUnreachable)
+            assertEquals(listOf("9.9.9.9", "149.112.112.112"), attempts)
+            assertEquals(1, dohCalls)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun upstreamBackoffGateCoordinatesImmediateAndThresholdBackoffAndSingleProbe() {
+        val gate = UpstreamBackoffGate()
+        val p1 = requireNotNull(gate.tryBegin(1_000L))
+        val p2 = requireNotNull(gate.tryBegin(1_000L))
+        assertFalse(p1.isProbe)
+        assertFalse(p2.isProbe)
+
+        // Immediate backoff (e.g., hard ENETUNREACH) triggers on first failure and blocks in-flight peers.
+        assertEquals(1, gate.recordFailure(p1, nowMs = 1_000L, immediateBackoff = true))
+        assertFalse(gate.isStillPermitted(p2, nowMs = 1_000L))
+        assertNull(gate.tryBegin(2_000L))
+        assertNull(gate.tryBegin(4_999L))
+
+        // After 4s backoff expires, only a single recovery probe is permitted.
+        val probe = requireNotNull(gate.tryBegin(5_000L))
+        assertTrue(probe.isProbe)
+        assertNull(gate.tryBegin(5_000L))
+
+        // Aborting the probe (e.g., pool busy) frees the probe slot immediately.
+        gate.abort(probe)
+        val retryProbe = requireNotNull(gate.tryBegin(5_000L))
+        assertTrue(retryProbe.isProbe)
+        assertTrue(gate.isStillPermitted(retryProbe, nowMs = 5_000L))
+
+        // Network change bumps epoch, clears backoff, and causes stale-epoch permits to be ignored.
+        gate.onNetworkChanged()
+        assertTrue(gate.isStillPermitted(retryProbe, nowMs = 5_000L))
+        assertEquals(0, gate.recordFailure(retryProbe, nowMs = 5_000L, immediateBackoff = true))
+
+        // Non-unreachable failures wait until 3 consecutive failures before engaging backoff.
+        val n1 = requireNotNull(gate.tryBegin(6_000L))
+        assertEquals(1, gate.recordFailure(n1, nowMs = 6_000L, immediateBackoff = false))
+        assertNotNull(gate.tryBegin(6_000L))
+        val n2 = requireNotNull(gate.tryBegin(6_000L))
+        assertEquals(2, gate.recordFailure(n2, nowMs = 6_000L, immediateBackoff = false))
+        assertNotNull(gate.tryBegin(6_000L))
+        val n3 = requireNotNull(gate.tryBegin(6_000L))
+        assertEquals(3, gate.recordFailure(n3, nowMs = 6_000L, immediateBackoff = false))
+        assertNull(gate.tryBegin(6_500L))
     }
 
     private open class TestSocket(bytes: ByteArray) : Socket() {

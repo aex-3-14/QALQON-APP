@@ -2,6 +2,7 @@ package uz.qalqon.app.vpn
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
@@ -41,9 +42,8 @@ internal object UnderlyingNetwork {
         return hasRoutableIpv6(cm, selectedNetwork(cm))
     }
 
-    fun hasRoutableIpv6(cm: ConnectivityManager, physical: Network?): Boolean {
-        if (physical == null) return true
-        val lp = runCatching { cm.getLinkProperties(physical) }.getOrNull() ?: return true
+    fun hasRoutableIpv6(lp: LinkProperties?): Boolean {
+        if (lp == null) return true
         val hasGlobalIpv6 = lp.linkAddresses.any { linkAddr ->
             val addr = linkAddr.address
             addr is Inet6Address && !addr.isLinkLocalAddress && !addr.isLoopbackAddress &&
@@ -58,9 +58,37 @@ internal object UnderlyingNetwork {
         return !hasIpv4
     }
 
+    fun hasRoutableIpv6(cm: ConnectivityManager, physical: Network?): Boolean {
+        if (physical == null) return true
+        val lp = runCatching { cm.getLinkProperties(physical) }.getOrNull()
+        return hasRoutableIpv6(lp)
+    }
+
     fun dnsServers(cm: ConnectivityManager, physical: Network?): List<InetAddress> {
         if (physical == null) return emptyList()
         return runCatching { cm.getLinkProperties(physical)?.dnsServers.orEmpty() }.getOrDefault(emptyList())
+    }
+
+    fun isValidated(cm: ConnectivityManager, physical: Network?): Boolean {
+        if (physical == null) return false
+        return runCatching {
+            val caps = cm.getNetworkCapabilities(physical) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        }.getOrDefault(false)
+    }
+
+    fun hasUsableLinks(cm: ConnectivityManager, physical: Network?): Boolean {
+        if (physical == null) return false
+        return runCatching {
+            val lp = cm.getLinkProperties(physical) ?: return@runCatching false
+            val hasAddress = lp.linkAddresses.any { linkAddr ->
+                val addr = linkAddr.address
+                !addr.isLoopbackAddress && !addr.isAnyLocalAddress
+            }
+            val hasRouteOrDns = lp.routes.any { it.isDefaultRoute } || lp.dnsServers.isNotEmpty()
+            hasAddress && hasRouteOrDns
+        }.getOrDefault(false)
     }
 
     fun protectedDatagramSocket(vpn: VpnService, physical: Network? = null): DatagramSocket {

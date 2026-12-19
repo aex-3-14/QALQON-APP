@@ -80,6 +80,8 @@ class CompactHashIndex private constructor(
             reader.use { br ->
                 while (true) {
                     val line = br.readLine() ?: break
+                    // Fast path avoids trim()/lowercase()/parseLine() allocations on clean 64-char hex lines.
+                    if (line.length == HASH_HEX_LENGTH && builder.addHex(line)) continue
                     val trimmed = line.trim()
                     if (trimmed.isEmpty() || trimmed[0] == '#') continue
                     val normalized = HashFileCodec.parseLine(trimmed) ?: continue
@@ -327,8 +329,8 @@ class CompactHashIndex private constructor(
         private var count = 0
         private var strictlySorted = true
 
-        fun addHex(hex64: String) {
-            if (count >= MAX_HASH_COUNT) return
+        fun addHex(hex64: String): Boolean {
+            if (count >= MAX_HASH_COUNT) return false
             val neededBytes = (count + 1) * HASH_BYTES
             if (neededBytes > buf.size) {
                 val currentCap = buf.size / HASH_BYTES
@@ -336,13 +338,14 @@ class CompactHashIndex private constructor(
                 buf = buf.copyOf(nextCap * HASH_BYTES)
             }
             val off = count * HASH_BYTES
-            if (!decodeHexInto(hex64, buf, off)) return
+            if (!decodeHexInto(hex64, buf, off)) return false
             if (strictlySorted && count > 0) {
                 if (compareRecordToTarget(buf, (count - 1) * HASH_BYTES, buf, off) >= 0) {
                     strictlySorted = false
                 }
             }
             count++
+            return true
         }
 
         fun build(): CompactHashIndex {
@@ -350,7 +353,8 @@ class CompactHashIndex private constructor(
             if (!strictlySorted && count > 1) {
                 sortInPlace(count)
                 val unique = deduplicateInPlace(count)
-                return CompactHashIndex(buf.copyOf(unique * HASH_BYTES))
+                val exactBytes = unique * HASH_BYTES
+                return CompactHashIndex(if (buf.size == exactBytes) buf else buf.copyOf(exactBytes))
             }
             val exactBytes = count * HASH_BYTES
             return CompactHashIndex(if (buf.size == exactBytes) buf else buf.copyOf(exactBytes))

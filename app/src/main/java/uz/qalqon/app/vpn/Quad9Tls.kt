@@ -66,15 +66,23 @@ internal class Quad9Tls(
     private var closed = false
     private var preferHttps = false
 
+    internal data class RequestResult(
+        val response: ByteArray?,
+        val networkUnreachable: Boolean = false,
+        val canceled: Boolean = false
+    )
+
     /** Called by the owning worker (or pooled sequentially). Only reset/close may run concurrently. */
-    fun request(query: ByteArray): ByteArray? {
+    fun request(query: ByteArray): ByteArray? = requestDetailed(query).response
+
+    internal fun requestDetailed(query: ByteArray): RequestResult {
         val ticket: Long
         val tryHttps: Boolean
         val pooled: Connection?
         val pooledIdleNs: Long
         val expired: Connection?
         synchronized(lock) {
-            if (closed || Thread.currentThread().isInterrupted) return null
+            if (closed || Thread.currentThread().isInterrupted) return RequestResult(null, canceled = true)
             ticket = generation
             tryHttps = preferHttps
             val now = nanoTime()
@@ -92,8 +100,8 @@ internal class Quad9Tls(
         expired?.close()
         if (tryHttps) {
             val response = requestDoh(query)
-            if (!isCurrent(ticket)) return null
-            if (response != null) return response
+            if (!isCurrent(ticket)) return RequestResult(null, canceled = true)
+            if (response != null) return RequestResult(response)
             log("Quad9 DNS", "HTTPS fallback unavailable; retrying TLS port 853", null)
             synchronized(lock) { if (generation == ticket) preferHttps = false }
         }
@@ -103,13 +111,17 @@ internal class Quad9Tls(
         val activeIp = pooled?.ip
         val ordered = if (activeIp != null && activeIp in candidates) listOf(activeIp) + candidates.filter { it != activeIp }
             else candidates
+        var ipv4HardUnreachable = false
+        var ipv6HardUnreachable = false
         for ((attempt, ip) in ordered.withIndex()) {
-            if (!isCurrent(ticket)) return null
-            if (ip.contains(':') && Quad9Endpoints.ipv6TemporarilyUnavailable()) continue
+            if (!isCurrent(ticket)) return RequestResult(null, canceled = true)
+            val isIpv6 = ip.contains(':')
+            if (isIpv6 && Quad9Endpoints.ipv6TemporarilyUnavailable()) continue
+            if (!isIpv6 && ipv4HardUnreachable) continue
             for (retry in 0..1) {
                 val reused = retry == 0 && pooled?.ip == ip
                 try {
-                    val current = if (reused) pooled!! else connect(ip, ticket) ?: return null
+                    val current = if (reused) pooled!! else connect(ip, ticket) ?: return RequestResult(null, canceled = true)
                     val socket = current.tls ?: error("DoT unavailable")
                     val output = DataOutputStream(socket.outputStream)
                     output.writeShort(query.size)
@@ -123,16 +135,16 @@ internal class Quad9Tls(
                     if (!PacketCodec.idMatch(query, response)) error("DNS response transaction mismatch")
                     val completedAt = nanoTime()
                     synchronized(lock) {
-                        if (!isCurrentLocked(ticket)) return null
+                        if (!isCurrentLocked(ticket)) return RequestResult(null, canceled = true)
                         current.sent++
                         current.lastUsed = completedAt
                         Quad9Endpoints.noteSuccess(ip)
                     }
                     maybeRecoverIdleTtl(completedAt, reused, pooledIdleNs)
-                    return response
+                    return RequestResult(response)
                 } catch (e: Exception) {
                     releaseSocket()
-                    if (!isCurrent(ticket)) return null
+                    if (!isCurrent(ticket)) return RequestResult(null, canceled = true)
                     if (reused && (e is EOFException || e is SocketException || e is SSLException)) {
                         if (pooledIdleNs >= MIN_IDLE_TTL_NS) {
                             val target = maxOf(MIN_IDLE_TTL_NS, pooledIdleNs - ADAPTIVE_MARGIN_NS)
@@ -150,24 +162,36 @@ internal class Quad9Tls(
                         continue
                     }
                     synchronized(lock) {
-                        if (!isCurrentLocked(ticket)) return null
+                        if (!isCurrentLocked(ticket)) return RequestResult(null, canceled = true)
                         Quad9Endpoints.noteFailure(ip, e)
                     }
+                    if (Quad9Endpoints.isHardNetworkUnreachable(e)) {
+                        if (isIpv6) ipv6HardUnreachable = true else ipv4HardUnreachable = true
+                    }
                     if (Quad9Endpoints.isNetworkUnreachable(e)) {
-                        log("Quad9 DoT", if (ip.contains(':')) "IPv6 upstream unavailable; using IPv4 fallback"
-                            else "Upstream $ip unreachable", null)
+                        val hasRemainingIpv4 = !ipv4HardUnreachable &&
+                            ordered.drop(attempt + 1).any { !it.contains(':') }
+                        val message = if (isIpv6 && hasRemainingIpv4) {
+                            "IPv6 upstream unavailable; using IPv4 fallback"
+                        } else {
+                            "Upstream $ip unreachable"
+                        }
+                        log("Quad9 DoT", message, null)
                     } else log("Quad9 DoT", "Resolver $ip:853 failed (attempt ${attempt + 1})", e)
                     break
                 }
             }
         }
+        val allHardUnreachable = ipv4HardUnreachable && (ipv6HardUnreachable || Quad9Endpoints.ipv6TemporarilyUnavailable())
+        if (allHardUnreachable) return RequestResult(null, networkUnreachable = true)
+        if (tryHttps) return RequestResult(null)
         synchronized(lock) {
-            if (!isCurrentLocked(ticket)) return null
+            if (!isCurrentLocked(ticket)) return RequestResult(null, canceled = true)
             preferHttps = true
         }
         log("Quad9 DNS", "TLS port 853 failed; trying HTTPS port 443", null)
         val response = requestDoh(query)
-        return if (isCurrent(ticket)) response else null
+        return if (isCurrent(ticket)) RequestResult(response) else RequestResult(null, canceled = true)
     }
 
     private fun connect(ip: String, ticket: Long): Connection? {
@@ -291,8 +315,9 @@ internal class Quad9Tls(
 internal class Quad9TlsPool(
     private val maxTotal: Int = 2,
     private val maxIdle: Int = 2,
-    private val connectCoalesceWaitMs: Long = 350L,
+    private val connectCoalesceWaitMs: Long = 1_200L,
     private val maxAcquireWaitMs: Long = 4_000L,
+    private val warmIdleThresholdMs: Long = 350L,
     private val createClient: () -> Quad9Tls?
 ) {
     private val lock = ReentrantLock()
@@ -302,6 +327,7 @@ internal class Quad9TlsPool(
     private var inFlight = 0
     private var warmingUp = false
     private var closed = false
+    private var completedLiveReleases = 0L
 
     fun adopt(client: Quad9Tls): Boolean {
         val adopted = lock.withLock {
@@ -327,9 +353,11 @@ internal class Quad9TlsPool(
         val toClose = ArrayList<Quad9Tls>()
         var chosen: Quad9Tls? = null
         var shouldCreate = false
+        var seenLiveReleases = -1L
 
         try {
             lock.withLock {
+                seenLiveReleases = completedLiveReleases
                 while (true) {
                     while (idle.isNotEmpty() && idle.last().isIdleExpired()) {
                         val stale = idle.removeLast()
@@ -341,7 +369,7 @@ internal class Quad9TlsPool(
                     }
                     if (!warmingUp && idle.isNotEmpty()) {
                         val client = idle.removeFirst()
-                        warmingUp = inFlight == 0 && client.idleForAtLeast(connectCoalesceWaitMs)
+                        warmingUp = inFlight == 0 && client.idleForAtLeast(warmIdleThresholdMs)
                         chosen = client
                         inFlight++
                         break
@@ -355,11 +383,16 @@ internal class Quad9TlsPool(
                     val nowMs = System.nanoTime() / 1_000_000L
                     val remHard = hardDeadline - nowMs
                     if (remHard <= 0L) break
+                    if (completedLiveReleases != seenLiveReleases) {
+                        seenLiveReleases = completedLiveReleases
+                        coalesceDeadline = nowMs + connectCoalesceWaitMs
+                    }
                     if (warmingUp) {
                         // A handshake plus the first DNS round trip can exceed the normal
                         // coalesce window. Wait for release, including a stale-socket retry.
                         available.await(remHard, TimeUnit.MILLISECONDS)
                         coalesceDeadline = System.nanoTime() / 1_000_000L + connectCoalesceWaitMs
+                        seenLiveReleases = completedLiveReleases
                     } else if (inFlight < maxTotal) {
                         val remCoalesce = coalesceDeadline - nowMs
                         if (remCoalesce <= 0L) {
@@ -430,6 +463,7 @@ internal class Quad9TlsPool(
                 idle.size < maxIdle
             ) {
                 idle.addFirst(client)
+                completedLiveReleases++
             } else {
                 all.remove(client)
                 toClose.add(client)
@@ -484,4 +518,82 @@ internal class Quad9TlsPool(
 
     internal fun idleCount(): Int = lock.withLock { idle.size }
     internal fun totalCount(): Int = lock.withLock { all.size }
+}
+
+/** Coordinates upstream failure backoff and single-probe recovery across DNS workers. */
+internal class UpstreamBackoffGate {
+    internal data class Permit(val epoch: Long, val isProbe: Boolean)
+
+    private val lock = Any()
+    private var epoch = 0L
+    private var consecutiveFailures = 0
+    private var backoffUntilMs = 0L
+    private var probeInFlight = false
+
+    fun currentEpoch(): Long = synchronized(lock) { epoch }
+
+    fun reset() {
+        synchronized(lock) {
+            consecutiveFailures = 0
+            backoffUntilMs = 0L
+            probeInFlight = false
+        }
+    }
+
+    fun onNetworkChanged(): Long = synchronized(lock) {
+        epoch++
+        consecutiveFailures = 0
+        backoffUntilMs = 0L
+        probeInFlight = false
+        epoch
+    }
+
+    fun enterBackoff(nowMs: Long, durationMs: Long) {
+        synchronized(lock) {
+            backoffUntilMs = maxOf(backoffUntilMs, nowMs + durationMs.coerceAtLeast(0L))
+            probeInFlight = false
+        }
+    }
+
+    fun tryBegin(nowMs: Long): Permit? = synchronized(lock) {
+        if (nowMs < backoffUntilMs) return@synchronized null
+        if (backoffUntilMs > 0L) {
+            if (probeInFlight) return@synchronized null
+            probeInFlight = true
+            return@synchronized Permit(epoch, isProbe = true)
+        }
+        Permit(epoch, isProbe = false)
+    }
+
+    fun isStillPermitted(permit: Permit, nowMs: Long): Boolean = synchronized(lock) {
+        if (permit.epoch == epoch && permit.isProbe) true else nowMs >= backoffUntilMs
+    }
+
+    fun recordSuccess(permit: Permit) {
+        synchronized(lock) {
+            if (permit.epoch != epoch) return
+            consecutiveFailures = 0
+            backoffUntilMs = 0L
+            probeInFlight = false
+        }
+    }
+
+    fun recordFailure(permit: Permit, nowMs: Long, immediateBackoff: Boolean): Int = synchronized(lock) {
+        if (permit.epoch != epoch) return@synchronized 0
+        if (permit.isProbe) probeInFlight = false
+        val count = ++consecutiveFailures
+        if (immediateBackoff || count >= 3) {
+            val delay = minOf(30_000L, 4_000L * count.coerceAtMost(8))
+            backoffUntilMs = nowMs + delay
+        }
+        count
+    }
+
+    fun abort(permit: Permit) {
+        synchronized(lock) {
+            if (permit.epoch == epoch && permit.isProbe) {
+                probeInFlight = false
+            }
+        }
+    }
 }

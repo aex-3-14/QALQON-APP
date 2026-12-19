@@ -75,7 +75,11 @@ internal class AdvancedTunnel(
     }
 
     fun inject(packet: ByteArray, length: Int) {
-        if (!closed.get()) engine.inject(packet, length.toLong())
+        if (closed.get() || length < 20 || length > packet.size || length > 1500) return
+        // gomobile copies the entire Java array across JNI; trim small control packets so
+        // 40-byte ACKs do not copy a full 1600-byte read buffer into native memory.
+        val wire = if (length <= packet.size / 2) packet.copyOf(length) else packet
+        engine.inject(wire, length.toLong())
     }
 
     fun networkChanged() {

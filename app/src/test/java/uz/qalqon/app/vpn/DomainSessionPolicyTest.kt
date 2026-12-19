@@ -89,6 +89,8 @@ class DomainSessionPolicyTest {
 
         assertTrue(DomainSessionPolicy.isSessionBlocked("evil-phish.example"))
         assertTrue(DomainSessionPolicy.isSessionBlocked("sub.evil-phish.example"))
+        assertEquals("evil-phish.example", DomainSessionPolicy.matchedSessionBlockedDomain("sub.evil-phish.example"))
+        assertNull(DomainSessionPolicy.matchedSessionBlockedDomain("safe-site.example"))
         assertFalse(DomainSessionPolicy.isSessionBlocked("safe-site.example"))
 
         assertNull("Main domain should be evicted from DNS cache", cache.get(qMain))

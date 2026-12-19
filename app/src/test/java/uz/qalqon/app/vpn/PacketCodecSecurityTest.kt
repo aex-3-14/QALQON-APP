@@ -227,4 +227,46 @@ class PacketCodecSecurityTest {
         assertNull(TcpResetPacket.udpReject(udp4.clone().apply { this[9] = 6 }, 32))
         assertNull(TcpResetPacket.udpReject(ByteArray(20), 20))
     }
+
+    @Test
+    fun isVirtualDnsDestinationMatchesIpv4AndIpv6WithoutOversizeErrors() {
+        val v4Match = ByteArray(1600).apply {
+            this[0] = 0x45
+            byteArrayOf(10, 88, 0, 1).copyInto(this, 16)
+        }
+        val v4Other = v4Match.clone().apply { this[19] = 2 }
+        assertTrue(PacketCodec.isVirtualDnsDestination(v4Match, 20))
+        assertFalse(PacketCodec.isVirtualDnsDestination(v4Other, 20))
+        assertFalse(PacketCodec.isVirtualDnsDestination(v4Match, 19))
+        assertFalse(PacketCodec.isVirtualDnsDestination(v4Match, 1601))
+
+        val v6Dns = byteArrayOf(0xfd.toByte(), 0x88.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        val v6Match = ByteArray(1600).apply {
+            this[0] = 0x60
+            v6Dns.copyInto(this, 24)
+        }
+        val v6Other = v6Match.clone().apply { this[39] = 2 }
+        assertTrue(PacketCodec.isVirtualDnsDestination(v6Match, 40))
+        assertFalse(PacketCodec.isVirtualDnsDestination(v6Other, 40))
+        assertFalse(PacketCodec.isVirtualDnsDestination(v6Match, 39))
+
+        val invalidVersion = v4Match.clone().apply { this[0] = 0x55 }
+        assertFalse(PacketCodec.isVirtualDnsDestination(invalidVersion, 40))
+
+        // parse() rejects non-virtual-DNS destinations for both IPv4 and IPv6.
+        val v4NonDnsUdp = ByteArray(40).apply {
+            this[0] = 0x45; this[3] = 40; this[9] = 17
+            byteArrayOf(10, 88, 0, 2).copyInto(this, 12)
+            byteArrayOf(8, 8, 8, 8).copyInto(this, 16)
+            this[23] = 53; this[25] = 20
+        }
+        assertNull(PacketCodec.parse(v4NonDnsUdp, v4NonDnsUdp.size))
+        val v6NonDnsUdp = ByteArray(60).apply {
+            this[0] = 0x60; this[5] = 20; this[6] = 17
+            byteArrayOf(0xfd.toByte(), 0x88.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2).copyInto(this, 8)
+            byteArrayOf(0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88.toByte(), 0x88.toByte()).copyInto(this, 24)
+            this[43] = 53; this[45] = 20
+        }
+        assertNull(PacketCodec.parse(v6NonDnsUdp, v6NonDnsUdp.size))
+    }
 }

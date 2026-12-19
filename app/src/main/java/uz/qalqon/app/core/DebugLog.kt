@@ -1,7 +1,6 @@
 package uz.qalqon.app.core
 
 import android.content.Context
-import android.util.Log
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,7 +64,7 @@ object DebugLog {
             val appCtx = context.applicationContext
             DebugLogVariant.logcat(TAG, level, area, message, cause)
             val now = System.currentTimeMillis()
-            val details = cause?.let { "\n" + Log.getStackTraceString(it) }.orEmpty()
+            val details = cause?.let { "\n" + it.stackTraceToString() }.orEmpty()
             writer.execute {
                 runCatching {
                     val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(now))

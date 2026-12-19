@@ -1,12 +1,15 @@
 package uz.qalqon.app.core
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.VpnService
 import android.os.Build
+import android.os.Debug
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -70,6 +73,64 @@ internal object DebugDiagnosticsRunner {
         val error: String? = null
     )
 
+    fun collectPerfAndRamSnapshot(context: Context): String {
+        if (!BuildConfig.DEBUG) return ""
+        val appCtx = context.applicationContext
+        val rt = Runtime.getRuntime()
+        val mib = 1024.0 * 1024.0
+        val jvmUsed = (rt.totalMemory() - rt.freeMemory()).coerceAtLeast(0L) / mib
+        val jvmTotal = rt.totalMemory().coerceAtLeast(0L) / mib
+        val jvmMax = rt.maxMemory().coerceAtLeast(0L) / mib
+        val nativeAlloc = Debug.getNativeHeapAllocatedSize().coerceAtLeast(0L) / mib
+        val nativeSize = Debug.getNativeHeapSize().coerceAtLeast(0L) / mib
+        val pssMb = runCatching {
+            val info = Debug.MemoryInfo()
+            Debug.getMemoryInfo(info)
+            info.totalPss / 1024.0
+        }.getOrDefault(-1.0)
+        val rssKb = AiReloadProfiler.sampleMemory().rssKb
+        val rssMb = if (rssKb >= 0L) rssKb / 1024.0 else -1.0
+        val am = runCatching { appCtx.getSystemService(ActivityManager::class.java) }.getOrNull()
+        val sysMi = ActivityManager.MemoryInfo()
+        val hasSys = am != null && runCatching { am.getMemoryInfo(sysMi); true }.getOrDefault(false)
+        val cpuMs = runCatching { Process.getElapsedCpuTime() }.getOrDefault(-1L)
+        val threads = Thread.activeCount()
+        val ai = AiPhishingStore.getIfLoaded()
+        val aiStatus = AiPhishingStore.status()
+        val aiEnabled = Prefs.aiPhishingProtection(appCtx)
+        val vpnMode = when {
+            !Quad9VpnService.isRunning -> "off"
+            Quad9VpnService.advancedActive -> "Advanced"
+            else -> "Regular"
+        }
+        val sb = StringBuilder(512)
+        sb.appendLine(String.format(Locale.US, "JVM heap:     %.2f / %.2f MiB (max %.2f)", jvmUsed, jvmTotal, jvmMax))
+        sb.appendLine(String.format(Locale.US, "Native heap:  %.2f / %.2f MiB", nativeAlloc, nativeSize))
+        sb.appendLine(
+            "Process RAM:  RSS=${if (rssMb >= 0.0) String.format(Locale.US, "%.2f MiB", rssMb) else "n/a"}, " +
+                "PSS=${if (pssMb >= 0.0) String.format(Locale.US, "%.2f MiB", pssMb) else "n/a"}"
+        )
+        if (hasSys) {
+            sb.appendLine(
+                String.format(
+                    Locale.US,
+                    "System RAM:   %.0f / %.0f MiB free (low=%s)",
+                    sysMi.availMem / mib, sysMi.totalMem / mib, sysMi.lowMemory
+                )
+            )
+        }
+        sb.appendLine("CPU / Tasks:  cpu=${cpuMs}ms, threads=$threads, lowRam=${am?.isLowRamDevice == true}")
+        sb.appendLine(
+            "AI Model:     enabled=$aiEnabled, status=$aiStatus, weights=${ai?.isWeightsLoaded == true}, " +
+                "verified=${ai?.isModelVerified == true}, load#${ai?.loadCount ?: 0}, offload#${ai?.offloadCount ?: 0}, cache=${ai?.cacheSize ?: 0}"
+        )
+        sb.appendLine(
+            "Subsystems:   vpn=$vpnMode, guard=${InstallGuardService.connected}, " +
+                "threatDb=${ThreatStore.isLoaded()}(${ThreatStore.totalBundledCount(appCtx)})"
+        )
+        return sb.toString().trimEnd()
+    }
+
     fun runAll(
         context: Context,
         onProgress: (completed: Int, total: Int, statusText: String) -> Unit
@@ -125,6 +186,10 @@ internal object DebugDiagnosticsRunner {
             }
         }
 
+        sb.appendLine()
+        sb.appendLine("=== Performance & RAM Snapshot ===")
+        sb.appendLine(collectPerfAndRamSnapshot(appCtx))
+
         val passed = outcomes.count { it.status == "PASS" }
         val report = sb.toString().trimEnd()
         printReportToLogcat(report)
@@ -145,11 +210,11 @@ internal object DebugDiagnosticsRunner {
         val details = ArrayList<String>()
         val wasLoaded = AiPhishingStore.isWeightsLoaded()
         return try {
-            val classifier = AiPhishingStore.ensureReady(appCtx)
+            val classifier = AiPhishingStore.ensureLoaded(appCtx)
                 ?: return SmokeOutcome(
                     "AI Inference Sanity",
                     "FAIL",
-                    listOf("AiPhishingStore.ensureReady returned null (status=${AiPhishingStore.status()}, reason=${AiPhishingStore.failureReason()})")
+                    listOf("AiPhishingStore.ensureLoaded returned null (status=${AiPhishingStore.status()}, reason=${AiPhishingStore.failureReason()})")
                 )
             details.add("bundle=${classifier.bundleVersion}, ort=${classifier.ortVersion}, features=${classifier.featureCount}, verified=${classifier.isModelVerified}")
             check(classifier.isModelVerified && classifier.featureCount == 141) {

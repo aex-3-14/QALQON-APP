@@ -28,7 +28,7 @@ QALQON ilovaning shaxsiy xotirasida xavfsizlik hodisalari tarixini (eng so‘ngg
 QALQON zararli ilovalar va firibgarlik (fishing) domenlarini internetga ulanmasdan aniqlash uchun ilovaning o‘zida quyidagi oflayn ma’lumotlar bazalari va AI modelini olib yuradi:
 • builtin_hashes.txt — GLA University Cybersecurity Lab tomonidan yaratilgan Droidware Android zararli dasturlar to‘plamidan (https://data.mendeley.com/datasets/x7sb4g2kkv/2) olingan fayl kodlari;
 • apk_hashes.jsonl.gz — abuse.ch MalwareBazaar (https://bazaar.abuse.ch) ruxsati bilan taqdim etilgan siqilgan zararli APK ma’lumotlar to‘plami (rasmiy ilova relizlarida);
-• ai_model/ (FUSION-3) — ONNX Runtime (model_int8.ort) asosidagi to‘liq oflayn AI firibgarlik domeni modeli. U Veb-himoya yoqilganda (ro‘yxat cheklovisiz rejimda) faqat normallashtirilgan domen nomini qurilmada tahlil qiladi; to‘liq URL yo‘llari yoki parollar diskka yozilmaydi va tashqi AI serverlariga yuborilmaydi.
+• ai_model/ (FUSION-5.3) — ONNX Runtime (fusion5_3_compact_int8.ort) asosidagi to‘liq oflayn AI firibgarlik domeni modeli. U Veb-himoya yoqilganda (ro‘yxat cheklovisiz rejimda) faqat normallashtirilgan domen nomini qurilmada tahlil qiladi; to‘liq URL yo‘llari yoki parollar diskka yozilmaydi va tashqi AI serverlariga yuborilmaydi.
 
 QALQON siqilgan `.gz` faylni xotiradan kichik bo‘laklarda ochib, faqat tezkor xotirada qisqa indeks tuzadi va diska alohida ochiq fayl yozmaydi. Barcha solishtirishlar va AI hisob-kitoblari faqat qurilmangizda bajariladi; tahdid bazalari va AI modeli faqat QALQON ilova yangilanishlari orqali yangilanadi.
 
@@ -69,7 +69,7 @@ QALQON ilovaning shaxsiy xotirasiga vaqt belgili ichki texnik qaydlarni yozadi (
 QALQON ичида интернетсиз ишлайдиган иккита офлайн маълумотлар базаси ва AI модели жойлаштирилган:
 • builtin_hashes.txt — Droidware Android зарарли дастурлар тўпламидан (GLA University Cybersecurity Lab, https://data.mendeley.com/datasets/x7sb4g2kkv/2) олинган кодлар;
 • apk_hashes.jsonl.gz — abuse.ch MalwareBazaar (https://bazaar.abuse.ch) рухсати билан тақдим этилган сиқилган зарарли APK тўплами (расмий илова релизларида);
-• ai_model/ (FUSION-3) — ONNX Runtime (model_int8.ort) асосидаги тўлиқ офлайн AI фирибгарлик домени модели. У веб-ҳимояда фақат нормаллаштирилган домен номини қурилмада таҳлил қилади; текширилган доменлар сақланмайди ва ташқи AI серверларига юборилмайди.
+• ai_model/ (FUSION-5.3) — ONNX Runtime (fusion5_3_compact_int8.ort) асосидаги тўлиқ офлайн AI фирибгарлик домени модели. У веб-ҳимояда фақат нормаллаштирилган домен номини қурилмада таҳлил қилади; текширилган доменлар сақланмайди ва ташқи AI серверларига юборилмайди.
 
 Сиқилган `.gz` файл дискка очилмасдан тезкор хотирада кичик бўлакларда ўқилади. Барча солиштиришлар ва AI таҳлили фақат қурилмангизда бажарилади ва базалар фақат илова янгиланишлари орқали янгиланади.
 
@@ -108,7 +108,7 @@ QALQON ичида интернетсиз ишлайдиган иккита оф�
 Для автономной работы без сети QALQON включает встроенные офлайн-базы угроз и локальную AI-модель:
 • builtin_hashes.txt — коды угроз, сформированные на основе датасета Droidware (Cybersecurity Lab, GLA University, https://data.mendeley.com/datasets/x7sb4g2kkv/2);
 • apk_hashes.jsonl.gz — сжатый набор данных о вредоносных APK, предоставленный с разрешения abuse.ch MalwareBazaar (https://bazaar.abuse.ch) в официальных выпусках приложения;
-• ai_model/ (FUSION-3) — офлайн AI-модель защиты от фишинга на базе ONNX Runtime (model_int8.ort). В веб-защите модель анализирует только нормализованное доменное имя локально на устройстве; проверяемые домены не сохраняются и не отправляются в сеть.
+• ai_model/ (FUSION-5.3) — офлайн AI-модель защиты от фишинга на базе ONNX Runtime (fusion5_3_compact_int8.ort). В веб-защите модель анализирует только нормализованное доменное имя локально на устройстве; проверяемые домены не сохраняются и не отправляются в сеть.
 
 Сжатый файл `.gz` распаковывается потоково небольшими фрагментами прямо в оперативной памяти и не извлекается на диск. Все сравнения и вычисления AI выполняются исключительно на устройстве, а базы и модель обновляются только через обновления самого приложения QALQON.
 
@@ -151,7 +151,7 @@ QALQON stores app-private local data including security-event history (most rece
 QALQON includes two offline threat databases and a local AI phishing model inside the app so checks work without an internet connection:
 • builtin_hashes.txt — SHA-256 indicators derived from the Droidware Android malware dataset (Cybersecurity Lab, GLA University, https://data.mendeley.com/datasets/x7sb4g2kkv/2);
 • apk_hashes.jsonl.gz — a compressed APK threat dataset courtesy of abuse.ch MalwareBazaar (https://bazaar.abuse.ch), used with permission in official QALQON app releases;
-• ai_model/ (FUSION-3) — a 100% offline domain phishing classifier powered by ONNX Runtime (`model_int8.ort`). Used by Website Protection (when unrestricted or awaiting allowlist download), it inspects only the normalized domain name on-device in RAM (and an in-memory 4,096-entry LRU cache). URL paths and passwords are never saved to disk or sent to any AI server.
+• ai_model/ (FUSION-5.3) — a 100% offline domain phishing classifier powered by ONNX Runtime (`fusion5_3_compact_int8.ort`). Used by Website Protection (when unrestricted or awaiting allowlist download), it inspects only the normalized domain name on-device in RAM (and an in-memory 4,096-entry LRU cache). URL paths and passwords are never saved to disk or sent to any AI server.
 
 The compressed `.gz` database is never extracted to disk; QALQON reads it in small chunks in memory using `GZIPInputStream` into a compact sorted index. All comparisons and AI scoring run strictly on your device, and threat databases and the AI model are updated only through QALQON app releases.
 

@@ -39,9 +39,12 @@ object DeviceScanner {
         val mode: String = "normal",
         val highRiskCount: Int = 0
     ) { val checked get() = installedChecked + fileApksChecked }
-    private fun hasFilePermission(c: Context): Boolean =
+    internal fun hasFilePermission(c: Context): Boolean =
         if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else c.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    /** Serializes APK scanning across manual, periodic, and post-install workers. */
+    internal inline fun <T> withScannerGate(block: () -> T): T = synchronized(scannerGate) { block() }
 
     /** Run on WorkManager/worker thread, not main. Progress callback is called on that thread. */
     fun run(context: Context, cancel: AtomicBoolean,
@@ -342,7 +345,7 @@ object DeviceScanner {
         if (!cancel.get()) {
             // A storage-only scan must never clear installed-app findings.
             if (scanInstalled) {
-                if (systemOnly) appReports.forEach { AppVerdictStore.put(c, it) }
+                if (systemOnly) AppVerdictStore.putAll(c, appReports)
                 else AppVerdictStore.replace(c, appReports, startedAt)
                 val reports = AppVerdictStore.loadFresh(c)
                 val storedSeverity = StoredApkStore.load(c).filter { entry ->

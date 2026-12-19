@@ -29,14 +29,17 @@ import kotlin.concurrent.write
 import kotlin.math.ln
 
 /**
- * Complete offline **FUSION-3** (`fusion3_infra_residual_oof`) phishing domain classifier
- * backed by ONNX Runtime (`model_int8.ort`) with swift on-demand load / RAM offload lifecycle:
+ * Complete offline **FUSION-5.3** (`fusion5_3_compact_int8`) phishing domain classifier
+ * backed by ONNX Runtime (`fusion5_3_compact_int8.ort`) with swift on-demand load / RAM offload lifecycle:
  *
- * - Lightweight resident shell (~200 KB, always available even when offloaded):
- *   metadata, thresholds, O(1) exact-host local blocklist, and 4,096-entry LRU prediction cache.
+ * - Lightweight resident shell (~250 KB, always available even when offloaded):
+ *   metadata, thresholds, O(1) exact-host local blocklist, PSL + FUSION-5.3 policy tables
+ *   (`infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`),
+ *   and 4,096-entry LRU prediction cache.
  * - Heavy ML weights (0 MB when offloaded):
- *   PSL rules, 4 Markov models (benign, phish, mainstream benign, mainstream phish),
- *   suffix & token priors, brand/lure analyzer, infrastructure taxonomy, and the compiled FUSION-3 `.ort` session.
+ *   4 Markov models (benign, phish, mainstream benign, mainstream phish),
+ *   suffix & token priors, feature-extraction brand/lure analyzer, infrastructure extractor,
+ *   and the compiled FUSION-5.3 `.ort` session.
  *
  * Pure JVM and thread-safe.
  */
@@ -48,13 +51,17 @@ class PhishingDomainClassifier private constructor(
     private val expectedModelSizeBytes: Long?,
     val thresholds: ThresholdConfig,
     private val localBlocklist: Set<String>,
+    private val psl: PslParser,
+    internal val policy: Fusion53Policy,
     private val openMappedAsset: ((String) -> ByteBuffer)?,
+    private val clockMs: () -> Long = ::defaultNowMs,
     private val openAsset: (String) -> InputStream
 ) {
     private class LoadedWeights(
         val extractor: DomainFeatureExtractor,
         val session: OrtSession,
-        val mappedModelBuffer: ByteBuffer? = null
+        val mappedModelBuffer: ByteBuffer? = null,
+        val workspacePool: ArrayDeque<DomainFeatureExtractor.FeatureWorkspace> = ArrayDeque(2)
     )
 
     private class LoadedModelSession(
@@ -68,13 +75,14 @@ class PhishingDomainClassifier private constructor(
     @Volatile private var weights: LoadedWeights? = null
     @Volatile var isModelVerified: Boolean = false
         private set
+    @Volatile private var mappedModelVerified: Boolean = false
     @Volatile var lastLoadMs: Long = 0L
         private set
     @Volatile var loadCount: Int = 0
         private set
     @Volatile var offloadCount: Int = 0
         private set
-    @Volatile var lastAccessMs: Long = nowMs()
+    @Volatile var lastAccessMs: Long = clockMs()
         private set
 
     val isWeightsLoaded: Boolean get() = weights != null
@@ -89,12 +97,14 @@ class PhishingDomainClassifier private constructor(
     )
 
     private data class CachedScore(
+        val asciiHost: String,
         val probability: Double,
         val rawLogit: Double,
         val isOfficialBrand: Boolean,
         val matchedBrand: String?,
         val signals: List<String>,
-        val hasStrongRandomToken: Boolean
+        val hasStrongRandomToken: Boolean,
+        val explicitBrandOrGovFlag: Boolean
     )
 
     // Unicode input can produce different structural features from the same DNS A-label.
@@ -114,12 +124,12 @@ class PhishingDomainClassifier private constructor(
 
     internal fun loadWeightsDetailed(): LoadResult {
         if (weights != null) {
-            lastAccessMs = nowMs()
+            lastAccessMs = clockMs()
             return LoadResult(loadedNow = false, elapsedMs = 0L, loadNumber = loadCount)
         }
         synchronized(loadLock) {
             if (weights != null) {
-                lastAccessMs = nowMs()
+                lastAccessMs = clockMs()
                 return LoadResult(loadedNow = false, elapsedMs = 0L, loadNumber = loadCount)
             }
             val startNs = System.nanoTime()
@@ -127,7 +137,7 @@ class PhishingDomainClassifier private constructor(
             val needsWarmup = !isModelVerified
 
             if (reloadTrace != null) {
-                val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+                val psl = this.psl
                 reloadTrace.markPsl()
                 val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
                 reloadTrace.markBrands()
@@ -178,13 +188,13 @@ class PhishingDomainClassifier private constructor(
                 reloadTrace.markWarmupDone()
 
                 sessionLock.write {
+                    isModelVerified = true
                     weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
                 }
-                isModelVerified = true
                 val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
                 lastLoadMs = elapsedMs
                 val currentLoad = ++loadCount
-                lastAccessMs = nowMs()
+                lastAccessMs = clockMs()
                 reloadTrace.finish(modelTrace)
                 return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
             }
@@ -201,7 +211,7 @@ class PhishingDomainClassifier private constructor(
             })
             var loadedModel: LoadedModelSession? = null
             try {
-                val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+                val psl = this.psl
                 val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
                 val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
                 val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
@@ -233,6 +243,7 @@ class PhishingDomainClassifier private constructor(
                     }
                 }
                 sessionLock.write {
+                    isModelVerified = true
                     weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
                 }
             } catch (t: Throwable) {
@@ -244,11 +255,10 @@ class PhishingDomainClassifier private constructor(
                 tokenFuture.cancel(false)
                 throw t
             }
-            isModelVerified = true
             val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
             lastLoadMs = elapsedMs
             val currentLoad = ++loadCount
-            lastAccessMs = nowMs()
+            lastAccessMs = clockMs()
             return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
         }
     }
@@ -315,6 +325,7 @@ class PhishingDomainClassifier private constructor(
             if (!MessageDigest.isEqual(digest.digest(), expectedDigest)) {
                 throw SecurityException("Model asset SHA-256 mismatch")
             }
+            mappedModelVerified = true
             if (modelTrace != null) modelTrace.addShaNs(d0)
         }
     }
@@ -364,7 +375,7 @@ class PhishingDomainClassifier private constructor(
             if (modelTrace != null) modelTrace.addReadNs(r0)
             verifyMappedModelBuffer(
                 buf = mappedBuf,
-                verifySha256 = !isModelVerified || openMappedAsset == null,
+                verifySha256 = !mappedModelVerified || openMappedAsset == null,
                 modelTrace = modelTrace
             )
             reloadTrace?.markModelBytesRead()
@@ -423,24 +434,27 @@ class PhishingDomainClassifier private constructor(
     /** Refreshes the idle access timestamp when heavy weights are resident in RAM. */
     internal fun touchAccess() {
         if (weights != null) {
-            lastAccessMs = nowMs()
+            lastAccessMs = clockMs()
         }
     }
 
     /** Returns remaining milliseconds before [idleTimeoutMs] expires, or 0 if already expired/offloaded. */
-    internal fun remainingIdleMs(idleTimeoutMs: Long, currentMs: Long = nowMs()): Long {
+    internal fun remainingIdleMs(idleTimeoutMs: Long, currentMs: Long = clockMs()): Long {
         if (idleTimeoutMs <= 0L || weights == null) return 0L
         return (idleTimeoutMs - (currentMs - lastAccessMs).coerceAtLeast(0L)).coerceAtLeast(0L)
     }
 
     /** Offloads heavy ML weights if [idleTimeoutMs] has elapsed since the last ML access. */
-    fun maybeOffloadIfIdle(idleTimeoutMs: Long, currentMs: Long = nowMs()): Boolean {
-        if (idleTimeoutMs <= 0L || weights == null) return false
-        if ((currentMs - lastAccessMs) < idleTimeoutMs) return false
+    fun maybeOffloadIfIdle(idleTimeoutMs: Long, currentMs: Long = clockMs()): Boolean =
+        maybeOffloadIfIdleMs(idleTimeoutMs, currentMs) != null
+
+    /** Offloads heavy ML weights if idle and returns offload duration in ms, or null if skipped. */
+    internal fun maybeOffloadIfIdleMs(idleTimeoutMs: Long, currentMs: Long = clockMs()): Long? {
+        if (idleTimeoutMs <= 0L || weights == null) return null
+        if ((currentMs - lastAccessMs) < idleTimeoutMs) return null
         synchronized(loadLock) {
-            if (weights == null || (currentMs - lastAccessMs) < idleTimeoutMs) return false
-            offload()
-            return true
+            if (weights == null || (currentMs - lastAccessMs) < idleTimeoutMs) return null
+            return offload()
         }
     }
 
@@ -465,16 +479,28 @@ class PhishingDomainClassifier private constructor(
         cached: CachedScore,
         profile: SensitivityProfile,
         minThreshold: Double = 0.0
-    ): Boolean = shouldBlockDnsGate(
-        probability = cached.probability,
-        effectiveThreshold = maxOf(thresholds.thresholdFor(profile), minThreshold),
-        isOfficialBrand = cached.isOfficialBrand,
-        signals = cached.signals,
-        hasStrongRandomToken = cached.hasStrongRandomToken
-    )
+    ): Boolean {
+        if (cached.isOfficialBrand) return false
+        val decision = policy.evaluate(
+            domain = cached.asciiHost,
+            score = cached.probability,
+            mode = profile.jsonKey,
+            explicitBrandOrGovFlag = cached.explicitBrandOrGovFlag
+        )
+        if (decision.action != Fusion53Policy.Action.BLOCK) return false
+        if (decision.reason in Fusion53Policy.POLICY_RULE_BLOCK_REASONS) return true
+        return shouldBlockDnsGate(
+            probability = cached.probability,
+            effectiveThreshold = maxOf(decision.blockThreshold, minThreshold),
+            isOfficialBrand = cached.isOfficialBrand,
+            signals = cached.signals,
+            hasStrongRandomToken = cached.hasStrongRandomToken
+        )
+    }
 
     private fun shouldBlockCnameScore(cached: CachedScore): Boolean {
         if (cached.isOfficialBrand) return false
+        if (policy.resolveTier(cached.asciiHost).first == "verified_onelink") return false
         if (cached.probability < thresholds.thresholdFor(SensitivityProfile.STRICT)) return false
         return cached.signals.any { it in CNAME_PHISHING_SIGNALS }
     }
@@ -489,7 +515,8 @@ class PhishingDomainClassifier private constructor(
     fun quickCheckDns(
         domain: String,
         profile: SensitivityProfile = SensitivityProfile.BALANCED,
-        minThreshold: Double = 0.0
+        minThreshold: Double = 0.0,
+        inferOnMiss: Boolean = true
     ): Boolean? {
         val trimmed = domain.trim().trimEnd('.').lowercase(Locale.ROOT)
         if (trimmed.isEmpty() || '.' !in trimmed) return false
@@ -502,10 +529,11 @@ class PhishingDomainClassifier private constructor(
         val key = scoreKey(norm)
         synchronized(cacheLock) {
             cache[key]?.let { cached ->
-                if (weights != null) lastAccessMs = nowMs()
+                if (weights != null) lastAccessMs = clockMs()
                 return shouldBlockDnsScore(cached, profile, minThreshold)
             }
         }
+        if (!inferOnMiss) return null
         val score = sessionLock.read {
             val w = weights ?: return null
             evaluateWithWeights(norm, w, key)
@@ -540,7 +568,7 @@ class PhishingDomainClassifier private constructor(
         val key = scoreKey(norm)
         synchronized(cacheLock) {
             cache[key]?.let { cached ->
-                if (weights != null) lastAccessMs = nowMs()
+                if (weights != null) lastAccessMs = clockMs()
                 return shouldBlockCnameScore(cached)
             }
         }
@@ -589,11 +617,20 @@ class PhishingDomainClassifier private constructor(
         }
 
         val cached = evaluateNormalized(norm)
-        val verdict = when {
-            cached.isOfficialBrand -> RiskVerdict.SAFE
-            cached.probability >= threshold -> RiskVerdict.PHISHING
-            cached.probability >= thresholds.tLow -> RiskVerdict.SUSPICIOUS
-            else -> RiskVerdict.SAFE
+        val decision = policy.evaluate(
+            domain = cached.asciiHost,
+            score = cached.probability,
+            mode = profile.jsonKey,
+            explicitBrandOrGovFlag = cached.explicitBrandOrGovFlag
+        )
+        val verdict = if (cached.isOfficialBrand) {
+            RiskVerdict.SAFE
+        } else {
+            when (decision.action) {
+                Fusion53Policy.Action.BLOCK -> RiskVerdict.PHISHING
+                Fusion53Policy.Action.WARN -> RiskVerdict.SUSPICIOUS
+                Fusion53Policy.Action.ALLOW -> RiskVerdict.SAFE
+            }
         }
         val micros = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000L
         return Assessment(
@@ -602,12 +639,29 @@ class PhishingDomainClassifier private constructor(
             probability = cached.probability,
             rawLogit = cached.rawLogit,
             verdict = verdict,
-            blockThreshold = threshold,
+            blockThreshold = decision.blockThreshold,
             tLow = thresholds.tLow,
             isOfficialBrand = cached.isOfficialBrand,
             matchedBrand = cached.matchedBrand,
             signals = cached.signals,
             inferenceMicros = micros
+        )
+    }
+
+    internal fun evaluatePolicy(
+        domain: String,
+        profile: SensitivityProfile = SensitivityProfile.BALANCED,
+        reputationState: String = "UNKNOWN"
+    ): Fusion53Policy.Decision? {
+        val norm = BrandAndLureAnalyzer.normalizeDomain(domain)
+        if (!norm.isValid) return null
+        val cached = evaluateNormalized(norm)
+        return policy.evaluate(
+            domain = cached.asciiHost,
+            score = cached.probability,
+            mode = profile.jsonKey,
+            reputationState = reputationState,
+            explicitBrandOrGovFlag = cached.explicitBrandOrGovFlag
         )
     }
 
@@ -657,44 +711,71 @@ class PhishingDomainClassifier private constructor(
         }
     }
 
+    private fun borrowWorkspace(
+        pool: ArrayDeque<DomainFeatureExtractor.FeatureWorkspace>?
+    ): DomainFeatureExtractor.FeatureWorkspace {
+        if (pool != null) {
+            synchronized(pool) {
+                if (pool.isNotEmpty()) return pool.removeLast()
+            }
+        }
+        return DomainFeatureExtractor.FeatureWorkspace()
+    }
+
+    private fun returnWorkspace(
+        pool: ArrayDeque<DomainFeatureExtractor.FeatureWorkspace>?,
+        ws: DomainFeatureExtractor.FeatureWorkspace
+    ) {
+        if (pool == null) return
+        ws.reset()
+        synchronized(pool) {
+            if (pool.size < MAX_WORKSPACE_POOL_SIZE) pool.addLast(ws)
+        }
+    }
+
     private fun runOrtInference(
         extractor: DomainFeatureExtractor,
         session: OrtSession,
-        norm: BrandAndLureAnalyzer.NormalizedDomain
-    ): Pair<Double, DomainFeatureExtractor.ExtractedFeatures> {
-        val extracted = extractor.extract(norm)
-        val env = OrtEnvironment.getEnvironment()
-
+        norm: BrandAndLureAnalyzer.NormalizedDomain,
+        pool: ArrayDeque<DomainFeatureExtractor.FeatureWorkspace>? = null
+    ): Pair<Double, DomainFeatureExtractor.ExtractedMeta> {
+        val ws = borrowWorkspace(pool)
         var tText: OnnxTensor? = null
         var tStruct: OnnxTensor? = null
         var tBody: OnnxTensor? = null
         var tChar: OnnxTensor? = null
         var tInfra: OnnxTensor? = null
-        val rawProb: Double
         try {
+            val meta = extractor.extractInto(norm, ws)
+            // Enforce FUSION-5.3 PaaS gate contract from infra_taxonomy_v5_3.json (`sync_v5_paas_gate=True`).
+            val (tier, _) = policy.resolveTier(norm.asciiFqdn)
+            ws.infraBuf.put(1, if (policy.isPaasGateActive(tier)) 1.0f else 0.0f)
+            ws.infraBuf.position(0).limit(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
+            val env = OrtEnvironment.getEnvironment()
+
             tText = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(extracted.text),
+                ws.textBuf,
                 longArrayOf(1L, Fusion2Encoders.TEXT_BINS.toLong())
             )
             tStruct = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(extracted.structure),
+                ws.structBuf,
                 longArrayOf(1L, FEATURE_COUNT.toLong())
             )
             tBody = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(extracted.bodyText),
+                ws.bodyBuf,
                 longArrayOf(1L, Fusion2Encoders.BODY_BINS.toLong())
             )
             tChar = OnnxTensor.createTensor(
                 env,
-                LongBuffer.wrap(extracted.charIds),
+                ws.charBuf,
                 longArrayOf(1L, Fusion2Encoders.CHAR_MAX_LEN.toLong())
             )
             tInfra = OnnxTensor.createTensor(
                 env,
-                FloatBuffer.wrap(extracted.infraFeatures),
+                ws.infraBuf,
                 longArrayOf(1L, InfraFeatureExtractor.INFRA_FEATURE_COUNT.toLong())
             )
             val inputs = mapOf(
@@ -704,25 +785,26 @@ class PhishingDomainClassifier private constructor(
                 "char_ids" to tChar,
                 "infra_features" to tInfra
             )
-            rawProb = session.run(inputs).use { result ->
+            val rawProb = session.run(inputs).use { result ->
                 val tensor = result.get("phishing_score").orElse(null) as? OnnxTensor
-                    ?: error("FUSION-3 ORT output phishing_score is missing or is not a tensor")
+                    ?: error("FUSION-5.3 ORT output phishing_score is missing or is not a tensor")
                 val shape = tensor.info.shape
                 check(tensor.info.type == OnnxJavaType.FLOAT &&
                     shape.size == 2 && shape[0] == 1L && shape[1] == 1L) {
-                    "Unexpected FUSION-3 ORT phishing_score tensor: ${tensor.info}"
+                    "Unexpected FUSION-5.3 ORT phishing_score tensor: ${tensor.info}"
                 }
                 tensor.floatBuffer.get(0).toDouble()
             }
+            check(rawProb in 0.0..1.0) { "Invalid FUSION-5.3 ORT probability: $rawProb" }
+            return rawProb to meta
         } finally {
             runCatching { tText?.close() }
             runCatching { tStruct?.close() }
             runCatching { tBody?.close() }
             runCatching { tChar?.close() }
             runCatching { tInfra?.close() }
+            returnWorkspace(pool, ws)
         }
-        check(rawProb in 0.0..1.0) { "Invalid FUSION-3 ORT probability: $rawProb" }
-        return rawProb to extracted
     }
 
     private fun evaluateWithWeights(
@@ -730,26 +812,77 @@ class PhishingDomainClassifier private constructor(
         w: LoadedWeights,
         key: ScoreKey
     ): CachedScore {
-        lastAccessMs = nowMs()
-        val (prob, extracted) = runOrtInference(w.extractor, w.session, norm)
+        lastAccessMs = clockMs()
+        val ws = borrowWorkspace(w.workspacePool)
+        var tText: OnnxTensor? = null
+        var tStruct: OnnxTensor? = null
+        var tBody: OnnxTensor? = null
+        var tChar: OnnxTensor? = null
+        var tInfra: OnnxTensor? = null
+        val prob: Double
+        val meta: DomainFeatureExtractor.ExtractedMeta
+        val signals: List<String>
+        val isOfficial: Boolean
+        val hasStrongRandomToken: Boolean
+        val explicitBrandOrGovFlag: Boolean
+        try {
+            meta = w.extractor.extractInto(norm, ws)
+            val (tier, _) = policy.resolveTier(norm.asciiFqdn)
+            ws.infraBuf.put(1, if (policy.isPaasGateActive(tier)) 1.0f else 0.0f)
+            ws.infraBuf.position(0).limit(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
+            val env = OrtEnvironment.getEnvironment()
+            tText = OnnxTensor.createTensor(env, ws.textBuf, longArrayOf(1L, Fusion2Encoders.TEXT_BINS.toLong()))
+            tStruct = OnnxTensor.createTensor(env, ws.structBuf, longArrayOf(1L, FEATURE_COUNT.toLong()))
+            tBody = OnnxTensor.createTensor(env, ws.bodyBuf, longArrayOf(1L, Fusion2Encoders.BODY_BINS.toLong()))
+            tChar = OnnxTensor.createTensor(env, ws.charBuf, longArrayOf(1L, Fusion2Encoders.CHAR_MAX_LEN.toLong()))
+            tInfra = OnnxTensor.createTensor(env, ws.infraBuf, longArrayOf(1L, InfraFeatureExtractor.INFRA_FEATURE_COUNT.toLong()))
+            val inputs = mapOf(
+                "text" to tText,
+                "structure" to tStruct,
+                "body_text" to tBody,
+                "char_ids" to tChar,
+                "infra_features" to tInfra
+            )
+            prob = w.session.run(inputs).use { result ->
+                val tensor = result.get("phishing_score").orElse(null) as? OnnxTensor
+                    ?: error("FUSION-5.3 ORT output phishing_score is missing or is not a tensor")
+                val shape = tensor.info.shape
+                check(tensor.info.type == OnnxJavaType.FLOAT &&
+                    shape.size == 2 && shape[0] == 1L && shape[1] == 1L) {
+                    "Unexpected FUSION-5.3 ORT phishing_score tensor: ${tensor.info}"
+                }
+                tensor.floatBuffer.get(0).toDouble()
+            }
+            check(prob in 0.0..1.0) { "Invalid FUSION-5.3 ORT probability: $prob" }
+            val bl = meta.brandLure
+            isOfficial = bl.isOfficialBrandDomain &&
+                !BrandAndLureAnalyzer.isSharedHostingHost(norm.asciiFqdn, meta.parsed)
+            signals = buildSignals(ws.structArray, meta.parsed, bl, isOfficial)
+            val sld = meta.parsed.sld
+            val sldDigits = sld.count { it in '0'..'9' }
+            hasStrongRandomToken = ws.structArray[21] > 0.0f ||
+                (sld.length >= 12 && sldDigits >= 4 && ws.structArray[82] >= 0.88f)
+            explicitBrandOrGovFlag = EXPLICIT_CUE_IDX.any { ws.structArray[it] > 0.0f }
+        } finally {
+            runCatching { tText?.close() }
+            runCatching { tStruct?.close() }
+            runCatching { tBody?.close() }
+            runCatching { tChar?.close() }
+            runCatching { tInfra?.close() }
+            returnWorkspace(w.workspacePool, ws)
+        }
 
         val pClamped = prob.coerceIn(1e-7, 1.0 - 1e-7)
         val rawLogit = ln(pClamped / (1.0 - pClamped))
-        val bl = extracted.brandLure
-        val isOfficial = bl.isOfficialBrandDomain &&
-            !BrandAndLureAnalyzer.isSharedHostingHost(norm.asciiFqdn, extracted.parsed)
-        val signals = buildSignals(extracted.structure, extracted.parsed, bl, isOfficial)
-        val sld = extracted.parsed.sld
-        val sldDigits = sld.count { it in '0'..'9' }
-        val hasStrongRandomToken = extracted.structure[21] > 0.0f ||
-            (sld.length >= 12 && sldDigits >= 4 && extracted.structure[82] >= 0.88f)
         val cached = CachedScore(
+            asciiHost = norm.asciiFqdn,
             probability = prob,
             rawLogit = rawLogit,
             isOfficialBrand = isOfficial,
-            matchedBrand = bl.matchedBrand,
+            matchedBrand = meta.brandLure.matchedBrand,
             signals = signals,
-            hasStrongRandomToken = hasStrongRandomToken
+            hasStrongRandomToken = hasStrongRandomToken,
+            explicitBrandOrGovFlag = explicitBrandOrGovFlag
         )
         synchronized(cacheLock) {
             cache[key] = cached
@@ -758,6 +891,7 @@ class PhishingDomainClassifier private constructor(
     }
 
     companion object {
+        private const val MAX_WORKSPACE_POOL_SIZE = 2
         const val FEATURE_COUNT = 141
         const val INFRA_FEATURE_COUNT = InfraFeatureExtractor.INFRA_FEATURE_COUNT
         const val MAX_MODEL_BYTES = 16 * 1024 * 1024
@@ -766,6 +900,7 @@ class PhishingDomainClassifier private constructor(
         private const val WARMUP_PROBE_DOMAIN = "wikipedia.org"
         private const val MAX_CACHE_ENTRIES = 4096
         private const val DGA_AUTO_BLOCK_THRESHOLD = 0.99
+        private val EXPLICIT_CUE_IDX = intArrayOf(105, 106, 113, 117, 140)
         private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
 
         private val loadExecutor = ThreadPoolExecutor(
@@ -849,7 +984,7 @@ class PhishingDomainClassifier private constructor(
             return probability >= DGA_AUTO_BLOCK_THRESHOLD && hasStrongRandomToken
         }
 
-        private fun nowMs(): Long = System.nanoTime() / 1_000_000L
+        private fun defaultNowMs(): Long = System.nanoTime() / 1_000_000L
 
         internal fun readVerifiedModelBytes(
             input: InputStream,
@@ -958,11 +1093,20 @@ class PhishingDomainClassifier private constructor(
         fun load(
             lazyLoad: Boolean = false,
             openMappedAsset: ((String) -> ByteBuffer)? = null,
+            clockMs: () -> Long = ::defaultNowMs,
             openAsset: (String) -> InputStream
         ): PhishingDomainClassifier {
             val meta = readMetadata(openAsset("metadata.json"))
             val thresholds = readThresholds(openAsset("thresholds.json"), meta.modelSha256)
             val localBlocklist = readLocalBlocklist(openAsset("local_blocklist.json.gz"))
+            val psl = PslParser.load(openAsset("psl_rules.json.gz"))
+            val policy = Fusion53Policy.load(
+                thresholds = thresholds,
+                psl = psl,
+                taxonomyInput = openAsset("infra_taxonomy_v5_3.json"),
+                onelinkAllowlistInput = openAsset("onelink_allowlist_v5_3.json"),
+                brandsYamlInput = openAsset("uzbekistan_brands_v5_3.yaml")
+            )
             val classifier = PhishingDomainClassifier(
                 bundleVersion = meta.bundleVersion,
                 ortVersion = meta.ortVersion,
@@ -971,7 +1115,10 @@ class PhishingDomainClassifier private constructor(
                 expectedModelSizeBytes = meta.modelSizeBytes,
                 thresholds = thresholds,
                 localBlocklist = localBlocklist,
+                psl = psl,
+                policy = policy,
                 openMappedAsset = openMappedAsset,
+                clockMs = clockMs,
                 openAsset = openAsset
             )
             if (!lazyLoad) {
@@ -1004,9 +1151,9 @@ class PhishingDomainClassifier private constructor(
         }
 
         private fun readMetadata(input: InputStream): BundleMeta {
-            var version = "FUSION-3"
+            var version = "FUSION-5.3"
             var ortVersion = "1.20.0"
-            var modelFile = "model_int8.ort"
+            var modelFile = "fusion5_3_compact_int8.ort"
             var modelSha256 = ""
             val fileSizes = HashMap<String, Long>(16)
             ModelJsonReader.openAutoDecompress(input).use { stream ->
@@ -1058,9 +1205,10 @@ class PhishingDomainClassifier private constructor(
         }
 
         private fun readThresholds(input: InputStream, modelSha256: String): ThresholdConfig {
-            var tLow = 0.4026472270488739
-            var tHigh = 0.673464834690094
+            var tLow = 0.6815175414085388
+            var tHigh = 0.82
             val map = HashMap<SensitivityProfile, Double>(4)
+            val paasAllowFloors = HashMap<String, Map<String, Double>>(4)
             ModelJsonReader.openAutoDecompress(input).use { stream ->
                 val reader = ModelJsonReader(stream)
                 reader.readObject { key ->
@@ -1068,9 +1216,22 @@ class PhishingDomainClassifier private constructor(
                         "t_low" -> tLow = reader.readDouble()
                         "t_high" -> tHigh = reader.readDouble()
                         "model_sha256" -> check(reader.readString().trim().equals(modelSha256, ignoreCase = true)) {
-                            "Thresholds were exported for a different FUSION-3 ORT model"
+                            "Thresholds were exported for a different FUSION-5.3 ORT model"
                         }
                         "comparison" -> check(reader.readString() == ">=") { "Unexpected threshold comparison" }
+                        "modes" -> reader.readObject { modeKey ->
+                            val thr = reader.readDouble()
+                            SensitivityProfile.values().firstOrNull { it.jsonKey == modeKey }?.let { profile ->
+                                map.putIfAbsent(profile, thr)
+                            }
+                        }
+                        "paas_allow_floors" -> reader.readObject { modeKey ->
+                            val tierMap = HashMap<String, Double>(4)
+                            reader.readObject { tierKey ->
+                                tierMap[tierKey] = reader.readDouble()
+                            }
+                            paasAllowFloors[modeKey] = tierMap
+                        }
                         "profiles" -> reader.readObject { profileKey ->
                             val profile = SensitivityProfile.values().firstOrNull { it.jsonKey == profileKey }
                                 ?: if (profileKey == "balanced_0.4pct_fpr" || profileKey == "balanced_0.5pct_fpr") {
@@ -1089,9 +1250,9 @@ class PhishingDomainClassifier private constructor(
                 }
             }
             check(tLow in 0.0..1.0 && tHigh in tLow..1.0 && map.values.all { it in 0.0..1.0 }) {
-                "Invalid FUSION-3 probability thresholds"
+                "Invalid FUSION-5.3 probability thresholds"
             }
-            return ThresholdConfig(tLow, tHigh, map)
+            return ThresholdConfig(tLow, tHigh, map, paasAllowFloors)
         }
     }
 }

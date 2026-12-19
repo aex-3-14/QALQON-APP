@@ -201,17 +201,28 @@ class PostInstallScanWorker(ctx: Context, params: WorkerParameters) : Worker(ctx
                     continue
                 }
                 val prevEntry = AppVerdictStore.load(context).firstOrNull { it.pkg == name }
-                val outcome = ScanEngine.scanInstalledPackage(
-                    c = context,
-                    app = appInfo,
-                    deep = false,
-                    cancel = {
-                        isStopped || Thread.currentThread().isInterrupted ||
-                            Prefs.isPaused(context) || !Prefs.backgroundScan(context)
-                    },
-                    verifiedStoreCache = verifiedStoreCache,
-                    isPostInstall = true
-                )
+                val outcome = DeviceScanner.withScannerGate {
+                    if (isStopped || Thread.currentThread().isInterrupted ||
+                        Prefs.isPaused(context) || !Prefs.backgroundScan(context)) {
+                        null
+                    } else {
+                        ScanEngine.scanInstalledPackage(
+                            c = context,
+                            app = appInfo,
+                            deep = false,
+                            cancel = {
+                                isStopped || Thread.currentThread().isInterrupted ||
+                                    Prefs.isPaused(context) || !Prefs.backgroundScan(context)
+                            },
+                            verifiedStoreCache = verifiedStoreCache,
+                            isPostInstall = true
+                        )
+                    }
+                }
+                if (outcome == null) {
+                    shouldRetry = !Prefs.isPaused(context) && Prefs.backgroundScan(context)
+                    break
+                }
                 if (isStopped || Thread.currentThread().isInterrupted ||
                     Prefs.isPaused(context) || !Prefs.backgroundScan(context)) {
                     shouldRetry = !Prefs.isPaused(context) && Prefs.backgroundScan(context)

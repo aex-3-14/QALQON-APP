@@ -157,5 +157,11 @@ class AiReloadProfilerTest {
         assertTrue(report.contains("Time to first verdict"))
         assertTrue(report.contains("Warm score (uncached)"))
         assertTrue(report.contains("Offload"))
+        assertEquals(3, summary.sha256MeasuredCycles)
+        assertNotNull(summary.baselineHeapMb)
+        assertNotNull(summary.finalHeapMb)
+        assertNotNull(summary.netHeapDeltaMb)
+        assertTrue(report.contains("SHA-256 measured cycles: 3/3"))
+        assertTrue(report.contains("Post-GC Retention (3 cycles, offloaded + cache cleared):"))
     }
 }

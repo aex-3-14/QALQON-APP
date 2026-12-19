@@ -65,7 +65,7 @@ object ThreatUpdater {
     internal const val PERIODIC_FRESH_MS = 6L * 60L * 60L * 1000L
     internal const val MIN_AUTO_ATTEMPT_GAP_MS = 15_000L
     internal const val MIN_OFFLINE_RETRY_MS = 15_000L
-    internal const val MAX_OFFLINE_RETRY_MS = 60L * 60_000L
+    internal const val MAX_OFFLINE_RETRY_MS = 24L * 60L * 60_000L
 
     private val rng = SecureRandom()
 
@@ -112,6 +112,28 @@ object ThreatUpdater {
 
     internal fun nextAllowedAt(c: Context, key: String): Long =
         prefs(c).getLong("${key}_next_allowed_at", 0L)
+
+    internal fun retryAfterUntil(c: Context, key: String): Long =
+        prefs(c).getLong("${key}_retry_after_until", 0L)
+
+    internal fun isBlockedForCheck(
+        nextAllowedAtMs: Long,
+        retryAfterUntilMs: Long,
+        manual: Boolean,
+        now: Long
+    ): Boolean = now < if (manual) retryAfterUntilMs else nextAllowedAtMs
+
+    internal fun isFeedBlockedForCheck(
+        c: Context,
+        key: String,
+        manual: Boolean,
+        now: Long = System.currentTimeMillis()
+    ): Boolean = isBlockedForCheck(nextAllowedAt(c, key), retryAfterUntil(c, key), manual, now)
+
+    internal fun allFeedsDeferredForManualCheck(c: Context, now: Long = System.currentTimeMillis()): Boolean =
+        isFeedBlockedForCheck(c, "dns", manual = true, now = now) &&
+            isFeedBlockedForCheck(c, "browser", manual = true, now = now) &&
+            isFeedBlockedForCheck(c, "messenger", manual = true, now = now)
 
     internal data class ManualCheckState(
         val lastAttemptMs: Long,
@@ -176,23 +198,49 @@ object ThreatUpdater {
         return if (committed) 0L else (next.nextAllowedAtMs - now).coerceAtLeast(MANUAL_INTERVAL_MS)
     }
 
+    internal fun evaluateActiveInternet(
+        hasActiveNetwork: Boolean,
+        activeIsVpn: Boolean,
+        activeValidated: Boolean,
+        hasPhysicalNetwork: Boolean,
+        physicalValidated: Boolean
+    ): Boolean {
+        if (!hasActiveNetwork) return false
+        if (!activeIsVpn) return activeValidated
+        return if (hasPhysicalNetwork) physicalValidated else activeValidated
+    }
+
     internal fun hasActiveInternet(c: Context): Boolean {
         val cm = c.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return true
+            ?: return false
         return runCatching {
             val active = cm.activeNetwork
-            val activeCaps = active?.let(cm::getNetworkCapabilities)
-            if (activeCaps != null &&
-                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            val activeCaps = active?.let(cm::getNetworkCapabilities) ?: return@runCatching false
+            val activeIsVpn = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            val activeValidated = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            ) {
-                return@runCatching true
+            if (!activeIsVpn) {
+                return@runCatching evaluateActiveInternet(
+                    hasActiveNetwork = true,
+                    activeIsVpn = false,
+                    activeValidated = activeValidated,
+                    hasPhysicalNetwork = false,
+                    physicalValidated = false
+                )
             }
-            val physical = UnderlyingNetwork.selectedNetwork(cm) ?: return@runCatching false
-            val physicalCaps = cm.getNetworkCapabilities(physical) ?: return@runCatching false
-            physicalCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            val physical = UnderlyingNetwork.selectedNetwork(cm)
+            val physicalCaps = physical?.let(cm::getNetworkCapabilities)
+            val physicalValidated = physicalCaps != null &&
+                physicalCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                 physicalCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        }.getOrDefault(true)
+            evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = true,
+                activeValidated = activeValidated,
+                hasPhysicalNetwork = physicalCaps != null,
+                physicalValidated = physicalValidated
+            )
+        }.getOrDefault(false)
     }
 
     internal fun autoAttemptWaitMillis(lastAttempt: Long, now: Long): Long {
@@ -214,7 +262,12 @@ object ThreatUpdater {
             2 -> TimeUnit.MINUTES.toMillis(2)
             3 -> TimeUnit.MINUTES.toMillis(5)
             4 -> TimeUnit.MINUTES.toMillis(15)
-            else -> TimeUnit.MINUTES.toMillis(30)
+            5 -> TimeUnit.MINUTES.toMillis(30)
+            6 -> TimeUnit.HOURS.toMillis(1)
+            7 -> TimeUnit.HOURS.toMillis(3)
+            8 -> TimeUnit.HOURS.toMillis(6)
+            9 -> TimeUnit.HOURS.toMillis(12)
+            else -> TimeUnit.HOURS.toMillis(24)
         }
         return applyJitter(baseMs, minFloorMs = MIN_OFFLINE_RETRY_MS)
             .coerceIn(MIN_OFFLINE_RETRY_MS, MAX_OFFLINE_RETRY_MS)
@@ -291,17 +344,27 @@ object ThreatUpdater {
             p.edit()
                 .remove("${prefix}_fail_count")
                 .remove("${prefix}_next_allowed_at")
+                .remove("${prefix}_retry_after_until")
                 .remove("allowlist_fail_count")
                 .remove("allowlist_next_allowed_at")
                 .apply()
             return 0L
         }
+        val now = System.currentTimeMillis()
         val count = p.getInt("${prefix}_fail_count", 0) + 1
         val waitMs = retryDelayMillis(count, missingRemote, retryAfterSec)
-        p.edit()
+        val editor = p.edit()
             .putInt("${prefix}_fail_count", count)
-            .putLong("${prefix}_next_allowed_at", System.currentTimeMillis() + waitMs)
-            .apply()
+            .putLong("${prefix}_next_allowed_at", now + waitMs)
+        if (retryAfterSec > 0L) {
+            editor.putLong(
+                "${prefix}_retry_after_until",
+                now + TimeUnit.SECONDS.toMillis(retryAfterSec.coerceIn(0L, 48L * 3600L))
+            )
+        } else {
+            editor.remove("${prefix}_retry_after_until")
+        }
+        editor.apply()
         return waitMs
     }
 
@@ -391,7 +454,8 @@ object ThreatUpdater {
                 .getOrElse { return result }
             if (before.installed(installed) != AppAllowlistUpdater.active(c).installed(installed)) {
                 runCatching { c.startService(Intent(c, Quad9VpnService::class.java)
-                    .setAction(Quad9VpnService.ACTION_RECONFIGURE)) }
+                    .setAction(Quad9VpnService.ACTION_RECONFIGURE)
+                    .putExtra(Quad9VpnService.EXTRA_REASON, "app_allowlist_update")) }
             }
         }
         return result
@@ -419,9 +483,15 @@ class AllowlistUpdateWorker(ctx: Context, params: WorkerParameters) : Worker(ctx
         }
         val dnsResult = AllowlistUpdater.checkNow(ctx)
         if (isStopped) return Result.success()
+        if (dnsResult == ThreatUpdater.OFFLINE) {
+            val delay = ThreatUpdater.recordOfflineDeferral(ctx)
+            val policy = if (isOfflineRetry) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
+            ThreatUpdater.scheduleOfflineRetry(ctx, delay, policy)
+            return Result.success()
+        }
         val appResult = ThreatUpdater.refreshAppList(ctx)
         if (isStopped) return Result.success()
-        if (dnsResult == ThreatUpdater.OFFLINE || Status.OFFLINE in appResult) {
+        if (Status.OFFLINE in appResult) {
             val delay = ThreatUpdater.recordOfflineDeferral(ctx)
             val policy = if (isOfflineRetry) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
             ThreatUpdater.scheduleOfflineRetry(ctx, delay, policy)

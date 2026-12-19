@@ -586,4 +586,98 @@ class BrowserUrlPolicyTest {
         assertEquals(BrowserUrlPolicy.BlockReason.NONE, withoutAi.reason)
         assertFalse(withoutAi.fromCache)
     }
+
+    @Test
+    fun updatableVerifiedBrowsersReceiveExtendedUrlBarIdsAndStrictIntentFiltering() {
+        val pkg = "org.cromite.cromite"
+        val ids = BrowserUrlPolicy.urlBarViewIds(pkg, verifiedBrowser = true)
+        for (expected in listOf(
+            "url_bar", "url_bar_title", "mozac_browser_toolbar_url_view",
+            "location_bar_edit_text", "location_bar_url",
+            "bro_omnibar_address_title_text", "bro_omnibar_address_edit_text",
+            "url_field", "address_bar_edit_text", "omnibarTextInput"
+        )) {
+            assertTrue("Missing $expected for updatable browser", "$pkg:id/$expected" in ids)
+        }
+        assertTrue(BrowserUrlPolicy.usesComposeToolbar(pkg, verifiedBrowser = true))
+
+        assertTrue(BrowserUrlPolicy.shouldAcceptBrowserIntent(true, 0, 0, true))
+        assertFalse(BrowserUrlPolicy.shouldAcceptBrowserIntent(false, 0, 0, true))
+        assertFalse(BrowserUrlPolicy.shouldAcceptBrowserIntent(true, 1, 0, true))
+        assertFalse(BrowserUrlPolicy.shouldAcceptBrowserIntent(true, 0, 1, true))
+        assertFalse(BrowserUrlPolicy.shouldAcceptBrowserIntent(true, 0, 0, false))
+    }
+
+    @Test
+    fun leaveNavigationPolicyAvoidsPrematureHomeAndRetriesBackBeforeFallback() {
+        val policy = BrowserUrlPolicy.LeaveNavigationPolicy
+
+        assertTrue(policy.isSameHost("evil-phish.uz", "WWW.evil-phish.uz."))
+        assertFalse(policy.isSameHost("evil-phish.uz", "safe-site.uz"))
+
+        // Successful first Back waits for recheck instead of jumping Home prematurely.
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.WAIT_RECHECK,
+            policy.afterBackAction(backSucceeded = true, attemptNumber = 1)
+        )
+        assertEquals(800L, policy.RECHECK_DELAY_MS)
+
+        // Failed first Back retries Back before ever falling back to Home.
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.RETRY_BACK,
+            policy.afterBackAction(backSucceeded = false, attemptNumber = 1)
+        )
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.FALLBACK_HOME,
+            policy.afterBackAction(backSucceeded = false, attemptNumber = 2)
+        )
+
+        // Recheck outcomes.
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.DONE,
+            policy.afterRecheck(stillOnSameDomain = false, attemptNumber = 1)
+        )
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.RETRY_BACK,
+            policy.afterRecheck(stillOnSameDomain = true, attemptNumber = 1)
+        )
+        assertEquals(
+            BrowserUrlPolicy.LeaveNavigationPolicy.Action.FALLBACK_HOME,
+            policy.afterRecheck(stillOnSameDomain = true, attemptNumber = 2)
+        )
+    }
+
+    @Test
+    fun fallbackProbeBackoffRateLimitsContentMissesButAlwaysRunsOnStateChangeOrSwitch() {
+        val backoff = BrowserUrlPolicy.FallbackProbeBackoff(baseCooldownMs = 1_500L, maxCooldownMs = 3_000L)
+        val browserA = "com.custom.browser"
+        val browserB = "org.mozilla.firefox"
+
+        // First check runs immediately.
+        assertTrue(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 10_000L))
+        backoff.recordOutcome(browserA, foundUrlBar = false, nowMs = 10_000L)
+
+        // Rapid content/scroll events skip fallback until baseCooldownMs (1500ms).
+        assertFalse(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 10_500L))
+        assertTrue(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 11_500L))
+
+        // Second consecutive miss escalates cooldown to maxCooldownMs (3000ms).
+        backoff.recordOutcome(browserA, foundUrlBar = false, nowMs = 11_500L)
+        assertFalse(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 13_500L))
+        assertTrue(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 14_500L))
+
+        // Window state change bypasses cooldown immediately and resets it.
+        assertTrue(backoff.shouldRunFallback(browserA, isStateChange = true, nowMs = 14_600L))
+        backoff.recordOutcome(browserA, foundUrlBar = false, nowMs = 14_600L)
+        assertFalse(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 15_000L))
+
+        // Hit resets cooldown immediately.
+        backoff.recordOutcome(browserA, foundUrlBar = true, nowMs = 15_100L)
+        assertTrue(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 15_200L))
+
+        // Switching browser package also runs immediately.
+        backoff.recordOutcome(browserA, foundUrlBar = false, nowMs = 15_200L)
+        assertFalse(backoff.shouldRunFallback(browserA, isStateChange = false, nowMs = 15_400L))
+        assertTrue(backoff.shouldRunFallback(browserB, isStateChange = false, nowMs = 15_400L))
+    }
 }

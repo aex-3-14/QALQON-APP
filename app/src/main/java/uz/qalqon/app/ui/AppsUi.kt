@@ -30,6 +30,7 @@ import uz.qalqon.app.security.ScanCoverage
 import uz.qalqon.app.security.StoredApkStore
 import uz.qalqon.app.security.Verdict
 import java.io.File
+import java.lang.ref.WeakReference
 import java.text.DateFormat
 import java.util.Date
 
@@ -64,31 +65,57 @@ internal fun MainActivity.loadAppsOffMainThread() {
     appsLoading = true
     val serial = ++appsLoadSerial
     val context = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
     Thread({
         // getInstalledPackages and reading/parsing the full report must not
         // run on Android's main thread, especially on budget devices.
         // Reconcile stored verdicts and shield severity with currently installed apps/APKs
         // so apps removed outside QALQON immediately clear stale RED/ORANGE shield states.
-        runCatching { ProtectionStatus.reconcileWithDevice(context, broadcastIfChanged = false) }
-        val result = runCatching { AppVerdictStore.loadFresh(context).sortedWith(APP_RANK_COMPARATOR) }
+        val installed = AppVerdictStore.fetchInstalledSnapshot(context)
+        runCatching {
+            ProtectionStatus.reconcileWithDevice(
+                context,
+                broadcastIfChanged = false,
+                preloadedInstalled = installed?.keys
+            )
+        }
+        val result = if (installed == null) {
+            Result.success(emptyList())
+        } else {
+            runCatching {
+                AppVerdictStore.loadFresh(context, preloadedInstalled = installed)
+                    .sortedWith(APP_RANK_COMPARATOR)
+            }
+        }
         val saved = runCatching { StoredApkStore.load(context).sortedWith(STORED_APK_RANK_COMPARATOR) }
-        runOnUiThread {
-            if (serial != appsLoadSerial || isFinishing || isDestroyed) return@runOnUiThread
-            appsLoading = false
+        mainHandler.post {
+            val act = actRef.get() ?: return@post
+            if (serial != act.appsLoadSerial || act.isFinishing || act.isDestroyed) return@post
+            act.appsLoading = false
+            val prevApps = act.appsSnapshot
+            val prevStored = act.storedSnapshot
+            val prevStoredLoaded = act.storedLoaded
+            val nextStored = saved.getOrDefault(emptyList())
+            var nextApps: List<AppVerdictStore.Entry> = emptyList()
             result.onSuccess {
-                appsSnapshot = it
-                storedSnapshot = saved.getOrDefault(emptyList())
-                storedLoaded = true
-                appsSnapshotAt = SystemClock.elapsedRealtime()
+                nextApps = it
+                act.appsSnapshot = it
+                act.storedSnapshot = nextStored
+                act.storedLoaded = true
+                act.appsSnapshotAt = SystemClock.elapsedRealtime()
             }.onFailure {
                 DebugLog.error(context, "AppList", "Could not load installed app results", it)
                 // Debounce retries on devices where PackageManager fails.
-                appsSnapshot = emptyList()
-                storedSnapshot = saved.getOrDefault(emptyList())
-                storedLoaded = true
-                appsSnapshotAt = SystemClock.elapsedRealtime()
+                act.appsSnapshot = emptyList()
+                act.storedSnapshot = nextStored
+                act.storedLoaded = true
+                act.appsSnapshotAt = SystemClock.elapsedRealtime()
             }
-            if (!uninstallUiPending && page in setOf("apps", "home", "stored_apks", "scan")) render()
+            val changed = prevApps != nextApps || prevStored != nextStored || !prevStoredLoaded
+            if (changed && !act.uninstallUiPending && act.page in setOf("apps", "home", "stored_apks", "scan")) {
+                act.render()
+            }
         }
     }, "QALQON-AppList").start()
 }
@@ -392,6 +419,11 @@ internal fun MainActivity.localizedReason(reason: String, systemSafe: Boolean = 
         "Сохта шифрлаш ва алдамчи файл кенгайтмаси биргаликда ишлатилган.",
         "Обнаружено сочетание поддельного шифрования и обманчивого расширения файла.",
         "Combined fake ZIP encryption and deceptive double extension evasion pattern detected.")
+    reason.startsWith("High-risk:") && reason.contains("zip-bomb", ignoreCase = true) -> l(
+        "Xavfli arxiv: zip-bomba belgilari (g‘ayritabiiy siqish yoki hajm) aniqlandi. Qurilmani himoya qilish uchun tekshiruv to‘xtatildi. Bu faylni ochmang va o‘rnatmang.",
+        "Хавфли архив: zip-бомба белгилари (ғайритабиий сиқиш ёки ҳажм) аниқланди. Қурилмани ҳимоя қилиш учун текширув тўхтатилди. Бу файлни очманг ва ўрнатманг.",
+        "Опасный архив: обнаружены признаки zip-бомбы (аномальное сжатие или размер). Проверка остановлена для защиты устройства. Не открывайте и не устанавливайте этот файл.",
+        "Dangerous archive: zip-bomb indicators detected (abnormal compression or size). Inspection was stopped to protect the device. Do not open or install this file.")
     reason.startsWith("High-risk:") -> if (apkFile) l(
         "Bu APK fayl rasmiy do‘kon orqali yuklanmagan va SMS hamda maxsus imkoniyat ruxsatlarini so‘raydi. Uni o‘rnatmaslik va o‘chirish tavsiya etiladi.",
         "Бу APK файл расмий дўкон орқали юкланмаган ва SMS ҳамда махсус имконият рухсатларини сўрайди. Уни ўрнатмаслик ва ўчириш тавсия этилади.",
@@ -446,6 +478,11 @@ internal fun MainActivity.localizedReason(reason: String, systemSafe: Boolean = 
         "Илова коди топилмади.",
         "Исполняемый код приложения не найден.",
         "No executable app code was found.")
+    reason.startsWith("ZIP archive checked;") -> l(
+        "ZIP arxiv tekshirildi: APK fayllar va zip-bomba belgilari topilmadi.",
+        "ZIP архив текширилди: APK файллар ва zip-бомба белгилари топилмади.",
+        "ZIP-архив проверен: APK-файлов и признаков zip-бомбы не найдено.",
+        "ZIP archive checked: no APK files or zip-bomb indicators were found.")
     reason.startsWith("Not scanned:") -> when {
         reason.contains("150 MB", ignoreCase = true) -> l(
             "Tekshirilmagan: fayl 150 MB dan katta. Uni Qo‘shimcha sozlamalar orqali tekshirishingiz mumkin.",
@@ -543,9 +580,8 @@ internal fun MainActivity.showSha256Dialog(titleName: String, sha: String) {
         .show().also { styleDialog(it) }
 }
 
-internal fun MainActivity.requestedAccessSummary(pkg: String?, apkPath: String?): String {
-    val perms: Set<String> = runCatching {
-        val pm = packageManager
+internal fun requestedAccessPermissions(pm: PackageManager, pkg: String?, apkPath: String?): Set<String> =
+    runCatching {
         val info = when {
             !pkg.isNullOrBlank() -> if (Build.VERSION.SDK_INT >= 33)
                 pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
@@ -557,6 +593,8 @@ internal fun MainActivity.requestedAccessSummary(pkg: String?, apkPath: String?)
         }
         info?.requestedPermissions?.toSet().orEmpty()
     }.getOrDefault(emptySet())
+
+internal fun MainActivity.formatRequestedAccessSummary(perms: Set<String>): String {
     if (perms.isEmpty()) return ""
     val items = ArrayList<String>()
     if ("android.permission.SYSTEM_ALERT_WINDOW" in perms) items += l(
@@ -588,6 +626,9 @@ internal fun MainActivity.requestedAccessSummary(pkg: String?, apkPath: String?)
         "К чему запрашивает доступ:", "What this app can access:")
     return "$heading\n" + items.joinToString("\n") { "• $it" }
 }
+
+internal fun MainActivity.requestedAccessSummary(pkg: String?, apkPath: String?): String =
+    formatRequestedAccessSummary(requestedAccessPermissions(packageManager, pkg, apkPath))
 
 internal fun MainActivity.showAppDetails(app: AppVerdictStore.Entry, title: String) {
     // Official-store installations are checked against known threat records.
@@ -685,40 +726,59 @@ internal fun MainActivity.confirmUninstall(pkg: String, name: String) {
 /** Retry briefly: some OEM uninstall dialogs return before PackageManager updates. */
 internal fun MainActivity.verifyUninstall(pkg: String, attempt: Int = 0) {
     if (isFinishing || isDestroyed) { uninstallUiPending = false; return }
-    val installed = runCatching {
-        @Suppress("DEPRECATION")
-        packageManager.getPackageInfo(pkg, 0)
-        true
-    }.getOrDefault(false)
-    if (!installed) {
-        AppVerdictStore.remove(this, pkg)
-        // 0.8.1: recompute the shield from the remaining findings so it does not
-        // stay red/orange because of an app that no longer exists.
-        runCatching { ProtectionStatus.recomputeAfterRemoval(applicationContext) }
-            .onFailure { DebugLog.error(this, "Uninstall", "Shield refresh failed", it) }
-        // A saved manual scan may include a now-removed application.
-        scanSummary = ManualScanWorker.removeIssue(applicationContext, pkg)
-            ?: scanSummary?.let { old -> old.copy(issues = old.issues.filterNot { it.label == pkg }) }
-        // Remove only this row from the already drawn snapshot. Clearing the
-        // whole snapshot made Home/apps briefly empty before an async reload.
-        val removedName = appsSnapshot?.firstOrNull { it.pkg == pkg }?.name?.takeIf { it.isNotBlank() } ?: pkg
-        appsSnapshot = appsSnapshot?.filterNot { it.pkg == pkg }
-        appsSnapshotAt = SystemClock.elapsedRealtime()
-        History.append(this, removedName, "APP_REMOVED", "Application removed from this device")
-        DebugDiagnosticsHooks.logUninstallConfirmed(this, pkg)
-        Toast.makeText(this, l("Ilova o‘chirildi", "Илова ўчирилди", "Приложение удалено", "App uninstalled"),
-            Toast.LENGTH_SHORT).show()
-        uninstallUiPending = false
-        if (page == "apps" || page == "home" || page == "scan") render()
-    } else if (attempt < 7) {
-        handler.postDelayed({ verifyUninstall(pkg, attempt + 1) }, 450L)
-    } else {
-        appsSnapshotAt = 0L
-        uninstallUiPending = false
-        Toast.makeText(this, l("Ilova hali o‘rnatilgan", "Илова ҳали ўрнатилган",
-            "Приложение не удалено", "App was not uninstalled"), Toast.LENGTH_SHORT).show()
-        if (page == "apps" || page == "home" || page == "scan") render()
-    }
+    val appCtx = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
+    val removedNameHint = appsSnapshot?.firstOrNull { it.pkg == pkg }?.name?.takeIf { it.isNotBlank() } ?: pkg
+    Thread({
+        val installed = runCatching {
+            @Suppress("DEPRECATION")
+            appCtx.packageManager.getPackageInfo(pkg, 0)
+            true
+        }.getOrDefault(false)
+        if (!installed) {
+            AppVerdictStore.remove(appCtx, pkg)
+            // 0.8.1: recompute the shield from the remaining findings so it does not
+            // stay red/orange because of an app that no longer exists.
+            runCatching { ProtectionStatus.recomputeAfterRemoval(appCtx) }
+                .onFailure { DebugLog.error(appCtx, "Uninstall", "Shield refresh failed", it) }
+            // A saved manual scan may include a now-removed application.
+            val updatedSummary = ManualScanWorker.removeIssue(appCtx, pkg)
+            History.append(appCtx, removedNameHint, "APP_REMOVED", "Application removed from this device")
+            DebugDiagnosticsHooks.logUninstallConfirmed(appCtx, pkg)
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                if (act.isFinishing || act.isDestroyed) return@post
+                act.scanSummary = updatedSummary
+                    ?: act.scanSummary?.let { old -> old.copy(issues = old.issues.filterNot { it.label == pkg }) }
+                // Remove only this row from the already drawn snapshot. Clearing the
+                // whole snapshot made Home/apps briefly empty before an async reload.
+                act.appsSnapshot = act.appsSnapshot?.filterNot { it.pkg == pkg }
+                act.appsSnapshotAt = SystemClock.elapsedRealtime()
+                Toast.makeText(act, act.l("Ilova o‘chirildi", "Илова ўчирилди", "Приложение удалено", "App uninstalled"),
+                    Toast.LENGTH_SHORT).show()
+                act.uninstallUiPending = false
+                if (act.page == "apps" || act.page == "home" || act.page == "scan") act.render()
+            }
+        } else {
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                if (act.isFinishing || act.isDestroyed) { act.uninstallUiPending = false; return@post }
+                if (attempt < 7) {
+                    act.handler.postDelayed({
+                        val live = actRef.get() ?: return@postDelayed
+                        live.verifyUninstall(pkg, attempt + 1)
+                    }, 450L)
+                } else {
+                    act.appsSnapshotAt = 0L
+                    act.uninstallUiPending = false
+                    Toast.makeText(act, act.l("Ilova hali o‘rnatilgan", "Илова ҳали ўрнатилган",
+                        "Приложение не удалено", "App was not uninstalled"), Toast.LENGTH_SHORT).show()
+                    if (act.page == "apps" || act.page == "home" || act.page == "scan") act.render()
+                }
+            }
+        }
+    }, "QALQON-VerifyUninstall").apply { isDaemon = true }.start()
 }
 
 /** Calculates the installed APK's unique code strictly on-device and explains how to search it online manually. */
@@ -728,19 +788,22 @@ internal fun MainActivity.showInstalledAppSha256(pkg: String, appName: String) {
     Toast.makeText(this, l("Fayl kodi tayyorlanmoqda…", "Файл коди тайёрланмоқда…",
         "Подготовка кода файла…", "Preparing file code…"), Toast.LENGTH_SHORT).show()
     val context = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
     Thread({
         val sha = runCatching {
             @Suppress("DEPRECATION")
             val info = context.packageManager.getApplicationInfo(pkg, 0)
             ScanCache.fingerprintForLookup(context, File(info.sourceDir))
         }.getOrNull()
-        runOnUiThread {
-            pendingAppHash = false
-            if (isFinishing || isDestroyed) return@runOnUiThread
+        mainHandler.post {
+            val act = actRef.get() ?: return@post
+            act.pendingAppHash = false
+            if (act.isFinishing || act.isDestroyed) return@post
             if (sha != null && sha.matches(Regex("[a-fA-F0-9]{64}"))) {
-                showSha256Dialog(appName, sha)
+                act.showSha256Dialog(appName, sha)
             } else {
-                Toast.makeText(this, l("Fayl kodini olib bo‘lmadi", "Файл кодини олиб бўлмади",
+                Toast.makeText(act, act.l("Fayl kodini olib bo‘lmadi", "Файл кодини олиб бўлмади",
                     "Не удалось получить код файла", "Could not read the file code"), Toast.LENGTH_LONG).show()
             }
         }

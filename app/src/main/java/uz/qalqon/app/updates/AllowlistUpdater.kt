@@ -77,7 +77,7 @@ object AllowlistUpdater {
 
     @Synchronized fun checkNow(c: Context, manual: Boolean = false): String {
         if (!manual && (!Prefs.accepted(c) || Prefs.isPaused(c) || !Prefs.autoUpdates(c))) return ThreatUpdater.DEFERRED
-        if (ThreatUpdater.isDnsInCooldown(c)) return ThreatUpdater.DEFERRED
+        if (ThreatUpdater.isFeedBlockedForCheck(c, "dns", manual)) return ThreatUpdater.DEFERRED
         val hadValidSnapshot = hasValidSnapshot(c)
         val freshFor = if (manual) ThreatUpdater.MANUAL_INTERVAL_MS else ThreatUpdater.PERIODIC_FRESH_MS
         if (hadValidSnapshot && System.currentTimeMillis() - lastCheck(c) in 0L until freshFor) return "Recently checked"
@@ -160,14 +160,17 @@ object AllowlistUpdater {
             if (changed) "Updated ${domains.size} domains" else "Same SHA-256; no rewrite"
         } catch (e: Exception) {
             // Stale or invalid data cannot replace last known-good file.
-            if (e is java.io.IOException && !ThreatUpdater.hasActiveInternet(c)) {
+            val offline = e is java.io.IOException && !ThreatUpdater.hasActiveInternet(c)
+            if (offline || e is java.net.UnknownHostException) {
+                val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
                 if (!manual) {
-                    DebugLog.info(c, "Allowlist", "No active internet during check; deferring until connection returns")
+                    val reason = if (offline) "No active internet" else "DNS resolution failed ($error)"
+                    DebugLog.info(c, "Allowlist", "$reason during check; deferring until connection returns")
                     return ThreatUpdater.OFFLINE
                 }
-                val error = "${e.javaClass.simpleName}: ${e.message.orEmpty().take(80)}"
                 prefs(c).edit().putString("last_error", error).apply()
-                DebugLog.error(c, "Allowlist", "Manual GitHub check failed while offline; last known-good list retained", e)
+                val reason = if (offline) "while offline" else "($error)"
+                DebugLog.error(c, "Allowlist", "Manual GitHub check failed $reason; last known-good list retained", e)
                 return "Allowlist check failed: $error"
             }
             ThreatUpdater.recordFeedResult(c, "dns", failed = true,

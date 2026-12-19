@@ -2,6 +2,8 @@ package uz.qalqon.app.ai
 
 import java.net.IDN
 import java.text.Normalizer
+import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import java.util.Locale
 import java.util.zip.CRC32
 import kotlin.math.sqrt
@@ -111,8 +113,13 @@ internal object Fusion2Encoders {
 
     fun encodeText(asciiFqdn: String): FloatArray {
         val out = FloatArray(TEXT_BINS)
+        encodeTextInto(asciiFqdn, FloatBuffer.wrap(out), ArrayList(128))
+        return out
+    }
+
+    fun encodeTextInto(asciiFqdn: String, out: FloatBuffer, dirtyOut: ArrayList<Int>) {
         val host = asciiFqdn.trim().lowercase(Locale.ROOT)
-        if (host.isEmpty() || '.' !in host) return out
+        if (host.isEmpty() || '.' !in host) return
 
         val labels = host.split('.')
         val bodyLabels = labels.subList(0, labels.size - 1)
@@ -134,16 +141,21 @@ internal object Fusion2Encoders {
         if (bins.isNotEmpty()) {
             val valF = (1.0 / sqrt(bins.size.toDouble())).toFloat()
             for (idx in bins) {
-                out[idx] = valF
+                out.put(idx, valF)
+                dirtyOut.add(idx)
             }
         }
-        return out
     }
 
     fun encodeBodyText(parsed: PslParser.ParsedDomain): FloatArray {
         val out = FloatArray(BODY_BINS)
+        encodeBodyTextInto(parsed, FloatBuffer.wrap(out), ArrayList(128))
+        return out
+    }
+
+    fun encodeBodyTextInto(parsed: PslParser.ParsedDomain, out: FloatBuffer, dirtyOut: ArrayList<Int>) {
         val sld = parsed.sld
-        if (sld.isEmpty()) return out
+        if (sld.isEmpty()) return
         val sub = parsed.sub
         val body = if (sub.isNotEmpty()) "$sub.$sld" else sld
 
@@ -191,15 +203,21 @@ internal object Fusion2Encoders {
         if (bins.isNotEmpty()) {
             val valF = (1.0 / sqrt(bins.size.toDouble())).toFloat()
             for (idx in bins) {
-                out[idx] = valF
+                out.put(idx, valF)
+                dirtyOut.add(idx)
             }
         }
-        return out
     }
 
     fun encodeCharIds(parsed: PslParser.ParsedDomain): LongArray {
         val out = LongArray(CHAR_MAX_LEN)
-        if (parsed.fqdn.isEmpty()) return out
+        encodeCharIdsInto(parsed, LongBuffer.wrap(out))
+        return out
+    }
+
+    fun encodeCharIdsInto(parsed: PslParser.ParsedDomain, out: LongBuffer) {
+        for (i in 0 until CHAR_MAX_LEN) out.put(i, 0L)
+        if (parsed.fqdn.isEmpty()) return
 
         val tail: String
         val prefix: String
@@ -225,9 +243,8 @@ internal object Fusion2Encoders {
 
         val limit = minOf(seq.length, CHAR_MAX_LEN)
         for (i in 0 until limit) {
-            out[i] = charToId(seq[i])
+            out.put(i, charToId(seq[i]))
         }
-        return out
     }
 
     private fun charToId(ch: Char): Long = when (ch) {

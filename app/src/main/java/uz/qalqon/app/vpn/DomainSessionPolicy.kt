@@ -48,18 +48,18 @@ object DomainSessionPolicy {
             "www.$host"
         }
 
-    private fun matchesWithParents(
+    private fun findMatchingDomain(
         map: LinkedHashMap<String, Long>,
         host: String,
         ttlMs: Long,
         now: Long
-    ): Boolean {
+    ): String? {
         var candidate = host
         while (true) {
             val recordedAt = map[candidate]
             if (recordedAt != null) {
                 if (now - recordedAt in 0L until ttlMs) {
-                    return true
+                    return candidate
                 }
                 map.remove(candidate)
             }
@@ -67,8 +67,15 @@ object DomainSessionPolicy {
             if (dot <= 0 || dot >= candidate.lastIndex) break
             candidate = candidate.substring(dot + 1)
         }
-        return false
+        return null
     }
+
+    private fun matchesWithParents(
+        map: LinkedHashMap<String, Long>,
+        host: String,
+        ttlMs: Long,
+        now: Long
+    ): Boolean = findMatchingDomain(map, host, ttlMs, now) != null
 
     private fun isTemporarilyBypassedLocked(host: String, now: Long): Boolean {
         val exact = tempBypass[host]
@@ -113,11 +120,14 @@ object DomainSessionPolicy {
     }
 
     /** Returns true if [domain] or any parent domain is in the Dynamic Session Blocklist. */
-    fun isSessionBlocked(domain: String?): Boolean {
-        val host = normalizeHost(domain) ?: return false
+    fun isSessionBlocked(domain: String?): Boolean = matchedSessionBlockedDomain(domain) != null
+
+    /** Returns the matched session-blocked host (exact or parent), or null if not blocked. */
+    fun matchedSessionBlockedDomain(domain: String?): String? {
+        val host = normalizeHost(domain) ?: return null
         val now = clockMs()
         return synchronized(lock) {
-            matchesWithParents(sessionBlocked, host, SESSION_BLOCK_TTL_MS, now)
+            findMatchingDomain(sessionBlocked, host, SESSION_BLOCK_TTL_MS, now)
         }
     }
 

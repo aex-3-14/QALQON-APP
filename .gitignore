@@ -38,10 +38,10 @@ malwarbazaar-dataset/
 app/src/main/assets/apk_hashes.jsonl.gz
 app/src/main/assets/apk_hashes.jsonl
 
-# Excluded private FUSION-3 AI model & feature artifacts
+# Excluded private FUSION-5.3 AI model & feature artifacts
 app/src/main/assets/ai_model/
 *.ort
 *.onnx
 markov_tables.bin
 tests/fixtures/markov_source/
-tests/fixtures/fusion3_android_parity_test.json
+tests/fixtures/fusion5_3_android_parity_test.json

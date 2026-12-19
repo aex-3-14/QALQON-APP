@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -44,15 +45,51 @@ type Engine struct {
 	dial       func(context.Context, string, string) (net.Conn, error)
 }
 
+const (
+	goMemoryLimitBytes = 32 * 1024 * 1024
+	goGCPercent        = 50
+	maxConcurrentFlows = 256
+	channelQueueDepth  = 128
+	tcpBufferMinBytes  = 4 * 1024
+	tcpBufferDefault   = 64 * 1024
+	tcpBufferMaxBytes  = 256 * 1024
+)
+
+var (
+	runtimeTuneOnce  sync.Once
+	tcpBufPool       = sync.Pool{New: func() any { b := make([]byte, 16*1024); return &b }}
+	udpLocalBufPool  = sync.Pool{New: func() any { b := make([]byte, 4*1024); return &b }}
+	udpRemoteBufPool = sync.Pool{New: func() any { b := make([]byte, 16*1024); return &b }}
+)
+
 func NewEngine(policy Policy) (*Engine, error) {
 	if policy == nil {
 		return nil, errors.New("missing VPN policy")
 	}
+	runtimeTuneOnce.Do(func() {
+		debug.SetGCPercent(goGCPercent)
+		debug.SetMemoryLimit(goMemoryLimitBytes)
+	})
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
-	ep := channel.New(256, 1500, "")
+	rcvOpt := tcpip.TCPReceiveBufferSizeRangeOption{
+		Min:     tcpBufferMinBytes,
+		Default: tcpBufferDefault,
+		Max:     tcpBufferMaxBytes,
+	}
+	sndOpt := tcpip.TCPSendBufferSizeRangeOption{
+		Min:     tcpBufferMinBytes,
+		Default: tcpBufferDefault,
+		Max:     tcpBufferMaxBytes,
+	}
+	if s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvOpt) != nil ||
+		s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndOpt) != nil {
+		s.Destroy()
+		return nil, errors.New("could not configure VPN TCP buffers")
+	}
+	ep := channel.New(channelQueueDepth, 1500, "")
 	const nic = 1
 	if s.CreateNIC(nic, ep) != nil || s.SetPromiscuousMode(nic, true) != nil || s.SetSpoofing(nic, true) != nil {
 		s.Destroy()
@@ -64,11 +101,11 @@ func NewEngine(policy Policy) (*Engine, error) {
 	})
 	lifetime, stop := context.WithCancel(context.Background())
 	network, disconnect := context.WithCancel(lifetime)
-	e := &Engine{policy: policy, stack: s, link: ep, slots: make(chan struct{}, 384),
+	e := &Engine{policy: policy, stack: s, link: ep, slots: make(chan struct{}, maxConcurrentFlows),
 		lifetime: lifetime, stop: stop, network: network, disconnect: disconnect}
 	d := &net.Dialer{Timeout: 8 * time.Second, Control: e.protect}
 	e.dial = d.DialContext
-	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, 0, 96, e.openTCP).HandlePacket)
+	s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, tcpBufferDefault, 96, e.openTCP).HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, e.openUDP)
 	return e, nil
 }
@@ -92,7 +129,8 @@ func (e *Engine) Inject(packet []byte, size int) {
 	if e.lifetime.Err() != nil {
 		return
 	}
-	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(append([]byte(nil), packet[:size]...))})
+	// buffer.MakeWithData copies packet[:size] into a gVisor-managed chunk, so no extra pre-copy is needed.
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet[:size])})
 	defer pkt.DecRef()
 	e.link.InjectInbound(protocol, pkt)
 }
@@ -104,9 +142,12 @@ func (e *Engine) ReadPacket() []byte {
 		return nil
 	}
 	defer p.DecRef()
-	v := p.ToView()
-	defer v.Release()
-	return append([]byte(nil), v.AsSlice()...)
+	out := make([]byte, p.Size())
+	n := 0
+	for _, chunk := range p.AsSlices() {
+		n += copy(out[n:], chunk)
+	}
+	return out[:n]
 }
 
 // Reset closes physical sockets following an Android network handoff.
@@ -128,7 +169,10 @@ func (e *Engine) Close() {
 		// Release the gomobile global reference: the Android policy owns this engine.
 		e.policy = nil
 		// Never wait for TCP cleanup on Android's main thread.
-		go e.stack.Destroy()
+		go func() {
+			e.stack.Destroy()
+			debug.FreeOSMemory()
+		}()
 	}
 }
 
@@ -242,14 +286,21 @@ func bridge(ctx context.Context, local, remote net.Conn, datagrams bool) {
 		remote.SetDeadline(deadline)
 	}
 	renew()
-	pump := func(dst, src net.Conn) {
+	pump := func(dst, src net.Conn, fromLocal bool) {
 		// Re-arming both socket timers on every packet costs CPU during large transfers.
 		nextRefresh := time.Now().Add(timeout / 10)
-		capacity := 32 * 1024
+		pool := &tcpBufPool
 		if datagrams {
-			capacity = 65535
+			if fromLocal {
+				// gVisor's TUN channel MTU is 1500B; 4 KiB covers standard datagrams with headroom.
+				pool = &udpLocalBufPool
+			} else {
+				pool = &udpRemoteBufPool
+			}
 		}
-		buf := make([]byte, capacity)
+		bp := pool.Get().(*[]byte)
+		defer pool.Put(bp)
+		buf := *bp
 		for {
 			n, err := src.Read(buf)
 			if n > 0 || (datagrams && err == nil) {
@@ -274,7 +325,7 @@ func bridge(ctx context.Context, local, remote net.Conn, datagrams bool) {
 		}
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); pump(remote, local) }()
-	pump(local, remote)
+	go func() { defer close(done); pump(remote, local, true) }()
+	pump(local, remote, false)
 	<-done
 }

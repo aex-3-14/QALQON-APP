@@ -345,8 +345,10 @@ internal fun MainActivity.home(c: LinearLayout) {
                 "Временно приостановлена", "Temporarily paused")
             else if (vpnLive()) l("Yoqilgan — saytlar tekshiriladi", "Ёқилган — сайтлар текширилади",
                 "Включено — сайты проверяются", "On — websites checked")
+            else if (vpnWaiting()) l("Internet kutilmoqda — avtomatik ulanadi", "Интернет кутилмоқда — автоматик уланади",
+                "Ожидание сети — подключится автоматически", "Waiting for internet — connects automatically")
             else l("O‘chirilgan", "Ўчирилган", "Выключено", "Off") },
-            checked = { vpnLive() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() },
+            checked = { vpnLive() || vpnWaiting() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() },
             onRow = { show("web_home") })
         vpnModeSelector(protection)
     }

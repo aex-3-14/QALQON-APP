@@ -145,6 +145,40 @@ internal fun MainActivity.debugMenu(c: LinearLayout) {
     card(c) { block ->
         add(
             block,
+            l("UNUMDORLIK VA XOTIRA", "УНУМДОРЛИК ВА ХОТИРА", "ПРОИЗВОДИТЕЛЬНОСТЬ И RAM", "PERFORMANCE & RAM"),
+            12f,
+            bold = true,
+            muted = true
+        )
+        gap(block, 6)
+        val perfView = TextView(this).apply {
+            text = DebugDiagnosticsRunner.collectPerfAndRamSnapshot(this@debugMenu)
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(p.text)
+            setTextIsSelectable(true)
+            setHorizontallyScrolling(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val perfScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = true
+            background = UiKit.shape(p.tint, dp(12).toFloat(), p.border, dp(1))
+            addView(perfView, LinearLayout.LayoutParams(-2, -2))
+        }
+        block.addView(perfScroll, LinearLayout.LayoutParams(-1, -2))
+        gap(block, 8)
+        button(
+            block,
+            l("Ko‘rsatkichlarni yangilash", "Кўрсаткичларни янгилаш", "Обновить показатели", "Refresh stats"),
+            primary = false
+        ) {
+            perfView.text = DebugDiagnosticsRunner.collectPerfAndRamSnapshot(this@debugMenu)
+        }
+    }
+
+    card(c) { block ->
+        add(
+            block,
             l("QURILMA TESTLARI", "ҚУРИЛМА ТЕСТЛАРИ", "ТЕСТЫ НА УСТРОЙСТВЕ", "ON-DEVICE TESTS"),
             12f,
             bold = true,

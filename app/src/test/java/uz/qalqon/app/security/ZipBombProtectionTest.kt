@@ -2,6 +2,7 @@ package uz.qalqon.app.security
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import uz.qalqon.app.updates.ThreatStore
@@ -10,6 +11,8 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.Random
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -91,9 +94,9 @@ class ZipBombProtectionTest {
             allowLargeFiles = false,
             maxCompressionRatio = 10L
         )
-        assertEquals(Verdict.UNKNOWN, res.verdict)
+        assertEquals(Verdict.SUSPICIOUS, res.verdict)
         assertEquals(ScanCoverage.NOT_ANALYZED, res.coverage)
-        assertTrue(res.primaryReason().contains("zip-bomb", ignoreCase = true))
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, res.primaryReason())
     }
 
     @Test
@@ -114,8 +117,9 @@ class ZipBombProtectionTest {
             allowLargeFiles = false,
             maxCompressionRatio = 10L
         )
+        assertEquals(Verdict.SUSPICIOUS, streamRes.verdict)
         assertEquals(ScanCoverage.NOT_ANALYZED, streamRes.coverage)
-        assertTrue(streamRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, streamRes.primaryReason())
 
         val dir = Files.createTempDirectory("qalqon_inner_bomb").toFile()
         try {
@@ -125,8 +129,9 @@ class ZipBombProtectionTest {
                 file = splitFile,
                 maxCompressionRatio = 10L
             )
+            assertEquals(Verdict.SUSPICIOUS, splitRes.verdict)
             assertEquals(ScanCoverage.NOT_ANALYZED, splitRes.coverage)
-            assertTrue(splitRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, splitRes.primaryReason())
         } finally {
             dir.deleteRecursively()
         }
@@ -146,8 +151,9 @@ class ZipBombProtectionTest {
             label = "cumulative_bomb.apk",
             allowLargeFiles = false
         )
+        assertEquals(Verdict.SUSPICIOUS, streamRes.verdict)
         assertEquals(ScanCoverage.NOT_ANALYZED, streamRes.coverage)
-        assertTrue(streamRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, streamRes.primaryReason())
     }
 
     @Test
@@ -179,8 +185,9 @@ class ZipBombProtectionTest {
                 }
             )
             assertFalse("Manifest parser must not run on overlapping zip-bomb", manifestCalled)
+            assertEquals(Verdict.SUSPICIOUS, downloadedRes.verdict)
             assertEquals(ScanCoverage.NOT_ANALYZED, downloadedRes.coverage)
-            assertTrue(downloadedRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, downloadedRes.primaryReason())
 
             // Authoritative SHA-256 malware match still escalates even on zip-bomb APK
             val bombSha = ScanEngine.sha256(dupOffsetFile)!!
@@ -193,8 +200,9 @@ class ZipBombProtectionTest {
             val splitOverlapFile = File(dir, "overlap.apks")
             splitOverlapFile.writeBytes(patchCentralDirectoryOverlappingOffsets(rawZip, secondOffsetOverride = 0))
             val splitRes = SplitArchiveScanner.scanSplitArchiveFile(splitOverlapFile)
+            assertEquals(Verdict.SUSPICIOUS, splitRes.verdict)
             assertEquals(ScanCoverage.NOT_ANALYZED, splitRes.coverage)
-            assertTrue(splitRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, splitRes.primaryReason())
         } finally {
             dir.deleteRecursively()
         }
@@ -262,5 +270,246 @@ class ZipBombProtectionTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    private fun buildSyntheticZip64WithUncompressedSize(
+        declaredUncompressed: Long,
+        useZip64Eocd: Boolean
+    ): ByteArray {
+        val nameBytes = "bomb.bin".toByteArray(Charsets.UTF_8)
+        val payload = ByteArray(16) { 0x41 }
+        val lfh = ByteBuffer.allocate(30 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x04034B50)
+            putShort(45)
+            putShort(0)
+            putShort(8) // deflate
+            putShort(0); putShort(0)
+            putInt(0)
+            putInt(payload.size)
+            putInt(if (declaredUncompressed > 0xFFFFFFFFL || declaredUncompressed < 0L) -1 else declaredUncompressed.toInt())
+            putShort(nameBytes.size.toShort())
+            putShort(0)
+            put(nameBytes)
+        }.array()
+
+        val cdOffset = lfh.size + payload.size
+        val z64Extra = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0x0001)
+            putShort(8)
+            putLong(declaredUncompressed)
+        }.array()
+        val cd = ByteBuffer.allocate(46 + nameBytes.size + z64Extra.size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x02014B50)
+            putShort(45); putShort(45)
+            putShort(0); putShort(8)
+            putShort(0); putShort(0)
+            putInt(0)
+            putInt(payload.size)
+            putInt(-1) // 0xFFFFFFFF sentinel -> read ZIP64 extra
+            putShort(nameBytes.size.toShort())
+            putShort(z64Extra.size.toShort())
+            putShort(0)
+            putShort(0); putShort(0); putInt(0)
+            putInt(0) // localOffset
+            put(nameBytes)
+            put(z64Extra)
+        }.array()
+
+        val out = ByteArrayOutputStream()
+        out.write(lfh)
+        out.write(payload)
+        out.write(cd)
+        if (useZip64Eocd) {
+            val z64EocdOff = cdOffset.toLong() + cd.size
+            val z64Eocd = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(0x06064B50)
+                putLong(44L)
+                putShort(45); putShort(45)
+                putInt(0); putInt(0)
+                putLong(1L); putLong(1L)
+                putLong(cd.size.toLong())
+                putLong(cdOffset.toLong())
+            }.array()
+            val z64Loc = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(0x07064B50)
+                putInt(0)
+                putLong(z64EocdOff)
+                putInt(1)
+            }.array()
+            out.write(z64Eocd)
+            out.write(z64Loc)
+        }
+        val eocd = ByteBuffer.allocate(22).order(ByteOrder.LITTLE_ENDIAN).apply {
+            putInt(0x06054B50)
+            putShort(0); putShort(0)
+            putShort(if (useZip64Eocd) -1 else 1)
+            putShort(if (useZip64Eocd) -1 else 1)
+            putInt(if (useZip64Eocd) -1 else cd.size)
+            putInt(if (useZip64Eocd) -1 else cdOffset)
+            putShort(0)
+        }.array()
+        out.write(eocd)
+        return out.toByteArray()
+    }
+
+    @Test
+    fun benignIncompressibleArchiveExceedingUncompressedCapIsNotFlaggedAsZipBomb() {
+        val randomBytes = ByteArray(1536 * 1024)
+        Random(42L).nextBytes(randomBytes) // incompressible (~1:1 ratio)
+        val dir = Files.createTempDirectory("qalqon_benign_large").toFile()
+        try {
+            val splitFile = File(dir, "benign_large.apks")
+            val apkBytes = validMinimalApkBytes()
+            splitFile.writeBytes(buildSimpleZip(listOf("base.apk" to apkBytes, "assets/data.bin" to randomBytes)))
+
+            val splitRes = SplitArchiveScanner.scanSplitArchiveFile(
+                file = splitFile,
+                maxTotalInflatedOverride = 512L * 1024L
+            )
+            assertEquals(Verdict.UNKNOWN, splitRes.verdict)
+            assertEquals(ScanCoverage.NOT_ANALYZED, splitRes.coverage)
+            assertTrue(SplitArchiveScanner.isNotScannedReason(splitRes.primaryReason()))
+            assertFalse(splitRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+
+            val zipStreamBytes = buildSimpleZip(listOf("data.bin" to randomBytes))
+            val zipRes = SplitArchiveScanner.scanZipArchiveStream(
+                input = zipStreamBytes.inputStream(),
+                label = "benign_large.zip",
+                maxTotalInflatedOverride = 512L * 1024L
+            )
+            assertEquals(Verdict.UNKNOWN, zipRes.verdict)
+            assertEquals(ScanCoverage.NOT_ANALYZED, zipRes.coverage)
+            assertTrue(SplitArchiveScanner.isNotScannedReason(zipRes.primaryReason()))
+            assertFalse(zipRes.primaryReason().contains("zip-bomb", ignoreCase = true))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectsZip64DeclaredBombInCentralDirectoryAndDownloadScan() {
+        val dir = Files.createTempDirectory("qalqon_zip64_bomb").toFile()
+        try {
+            val extraOnly = File(dir, "zip64_extra.apk").apply {
+                writeBytes(buildSyntheticZip64WithUncompressedSize(5L * 1024 * 1024 * 1024, useZip64Eocd = false))
+            }
+            val pre1 = SplitArchiveScanner.inspectZipCentralDirectory(extraOnly)
+            assertTrue(pre1.zipBomb)
+            val res1 = ScanEngine.scanDownloadedFileInternal(extraOnly)
+            assertEquals(Verdict.SUSPICIOUS, res1.verdict)
+            assertEquals(ScanCoverage.NOT_ANALYZED, res1.coverage)
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, res1.primaryReason())
+
+            val fullZ64 = File(dir, "zip64_full.apk").apply {
+                writeBytes(buildSyntheticZip64WithUncompressedSize(8L * 1024 * 1024 * 1024, useZip64Eocd = true))
+            }
+            val pre2 = SplitArchiveScanner.inspectZipCentralDirectory(fullZ64)
+            assertTrue(pre2.zipBomb)
+            val res2 = ScanEngine.scanDownloadedFileInternal(fullZ64)
+            assertEquals(Verdict.SUSPICIOUS, res2.verdict)
+            assertEquals(ScanCoverage.NOT_ANALYZED, res2.coverage)
+            assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, res2.primaryReason())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun detectsOverlappingOffsetsZipBombInStreamingApkAndZipScans() {
+        val rawZip = buildSimpleZip(
+            listOf(
+                "a.bin" to ByteArray(64) { 0x41 },
+                "b.bin" to ByteArray(64) { 0x42 }
+            )
+        )
+        val overlapStreamBytes = patchCentralDirectoryOverlappingOffsets(rawZip, secondOffsetOverride = 0)
+
+        val apkRes = SplitArchiveScanner.scanApkStream(
+            input = overlapStreamBytes.inputStream(),
+            label = "overlap_stream.apk"
+        )
+        assertEquals(Verdict.SUSPICIOUS, apkRes.verdict)
+        assertEquals(ScanCoverage.NOT_ANALYZED, apkRes.coverage)
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, apkRes.primaryReason())
+
+        val zipRes = SplitArchiveScanner.scanZipArchiveStream(
+            input = overlapStreamBytes.inputStream(),
+            label = "overlap_stream.zip"
+        )
+        assertEquals(Verdict.SUSPICIOUS, zipRes.verdict)
+        assertEquals(ScanCoverage.NOT_ANALYZED, zipRes.coverage)
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, zipRes.primaryReason())
+    }
+
+    @Test
+    fun detectsRecursiveNestedZipBombAndFanout() {
+        // 4 levels deep exceeding MAX_NESTING_DEPTH (= 3) with >= 4 nested archives -> zip-bomb
+        var nested = buildSimpleZip(listOf("payload.txt" to ByteArray(2048) { 0x41 }))
+        for (layer in 1..4) {
+            nested = buildSimpleZip(listOf("layer_$layer.zip" to nested, "sibling_$layer.zip" to nested))
+        }
+        val res = SplitArchiveScanner.scanZipArchiveStream(
+            input = nested.inputStream(),
+            label = "nested_bomb.zip"
+        )
+        assertEquals(Verdict.SUSPICIOUS, res.verdict)
+        assertEquals(ScanCoverage.NOT_ANALYZED, res.coverage)
+        assertEquals(SplitArchiveScanner.REASON_HIGH_RISK_ZIP_BOMB, res.primaryReason())
+    }
+
+    @Test
+    fun scanZipArchiveStreamInspectsApksInZipEncryptedZipAndCleanZip() {
+        val innerApk = validMinimalApkBytes()
+        val innerSha = MessageDigest.getInstance("SHA-256").digest(innerApk)
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+        // 1. APK inside a ZIP archive matches known malware hash
+        val zipWithApk = buildSimpleZip(listOf("folder/evil.apk" to innerApk, "readme.txt" to "hi".toByteArray()))
+        val apkHit = SplitArchiveScanner.scanZipArchiveStream(
+            input = zipWithApk.inputStream(),
+            label = "bundle.zip",
+            matchHash = { sha -> if (sha == innerSha) ThreatStore.MatchSource.DROIDWARE else ThreatStore.MatchSource.NONE }
+        )
+        assertEquals(Verdict.MALICIOUS, apkHit.verdict)
+
+        // 2. APK inside a nested ZIP inside a ZIP archive matches known malware hash
+        val outerNestedZip = buildSimpleZip(listOf("inner/archive.zip" to zipWithApk))
+        val nestedHit = SplitArchiveScanner.scanZipArchiveStream(
+            input = outerNestedZip.inputStream(),
+            label = "outer.zip",
+            matchHash = { sha -> if (sha == innerSha) ThreatStore.MatchSource.DROIDWARE else ThreatStore.MatchSource.NONE }
+        )
+        assertEquals(Verdict.MALICIOUS, nestedHit.verdict)
+
+        // 3. Encrypted ZIP returns Not scanned
+        val baseZip = buildSimpleZip(listOf("secret.txt" to "hello".toByteArray())).copyOf()
+        val cdIdx = baseZip.indices.first { i ->
+            i + 3 < baseZip.size && baseZip[i] == 0x50.toByte() && baseZip[i + 1] == 0x4B.toByte() &&
+                baseZip[i + 2] == 0x01.toByte() && baseZip[i + 3] == 0x02.toByte()
+        }
+        val lfhIdx = baseZip.indices.first { i ->
+            i + 3 < baseZip.size && baseZip[i] == 0x50.toByte() && baseZip[i + 1] == 0x4B.toByte() &&
+                baseZip[i + 2] == 0x03.toByte() && baseZip[i + 3] == 0x04.toByte()
+        }
+        baseZip[cdIdx + 8] = (baseZip[cdIdx + 8].toInt() or 0x01).toByte()
+        baseZip[lfhIdx + 6] = (baseZip[lfhIdx + 6].toInt() or 0x01).toByte()
+        val encRes = SplitArchiveScanner.scanZipArchiveStream(
+            input = baseZip.inputStream(),
+            label = "encrypted.zip"
+        )
+        assertEquals(Verdict.UNKNOWN, encRes.verdict)
+        assertEquals(ScanCoverage.NOT_ANALYZED, encRes.coverage)
+        assertTrue(encRes.primaryReason().contains("encrypted", ignoreCase = true))
+
+        // 4. Clean non-APK ZIP completes cleanly with FULL coverage and SHA-256
+        val cleanZip = buildSimpleZip(listOf("docs/notes.txt" to "clean archive content".toByteArray()))
+        val cleanRes = SplitArchiveScanner.scanZipArchiveStream(
+            input = cleanZip.inputStream(),
+            label = "clean.zip"
+        )
+        assertEquals(Verdict.UNKNOWN, cleanRes.verdict)
+        assertEquals(ScanCoverage.FULL, cleanRes.coverage)
+        assertEquals(SplitArchiveScanner.REASON_CLEAN_NON_APK_ZIP, cleanRes.primaryReason())
+        assertNotNull(cleanRes.sha256)
     }
 }

@@ -28,8 +28,26 @@ import uz.qalqon.app.vpn.AppCategory
 import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.packageKey
 import uz.qalqon.app.vpn.Quad9VpnService
+import java.lang.ref.WeakReference
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.atomic.AtomicBoolean
+
+private fun MainActivity.ensureAiPreloadCallback() {
+    if (aiWaiterPending) return
+    aiWaiterPending = true
+    val actRef = WeakReference(this)
+    val mainHandler = handler
+    AiPhishingStore.preloadAsync(applicationContext) {
+        mainHandler.post {
+            val act = actRef.get() ?: return@post
+            act.aiWaiterPending = false
+            if (!act.isFinishing && !act.isDestroyed && act.page in setOf("web_home", "dns")) {
+                act.refreshProtection()
+            }
+        }
+    }
+}
 
 /** More/Settings tab, Detailed settings, Privacy, Scan settings, Updates, and Web/DNS protection screens. */
 internal fun MainActivity.backToMore(
@@ -437,10 +455,15 @@ internal fun MainActivity.scanSettings(c: LinearLayout) {
 }
 
 internal fun MainActivity.updateSettings(c: LinearLayout) {
-    if (!ThreatStore.isLoaded()) {
-        ThreatStore.preloadAsync(this) {
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed && page == "update_settings") render()
+    if (!ThreatStore.isLoaded() && !threatWaiterPending) {
+        threatWaiterPending = true
+        val actRef = WeakReference(this)
+        val mainHandler = handler
+        ThreatStore.preloadAsync(applicationContext) {
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                act.threatWaiterPending = false
+                if (!act.isFinishing && !act.isDestroyed && act.page == "update_settings") act.render()
             }
         }
     }
@@ -657,9 +680,7 @@ internal fun MainActivity.vpnModeSelector(block: LinearLayout) {
 /** Simple Home web-protection screen; detailed controls remain in More. */
 internal fun MainActivity.webHome(c: LinearLayout) {
     if (vpnLive() && Prefs.aiPhishingProtection(this) && AiPhishingStore.status() == AiPhishingStore.Status.LOADING) {
-        AiPhishingStore.preloadAsync(this) {
-            runOnUiThread { if (!isFinishing && !isDestroyed && page == "web_home") refreshProtection() }
-        }
+        ensureAiPreloadCallback()
     }
     add(c, l("Veb-himoya", "Веб-ҳимоя", "Защита сайтов", "Web protection"), 25f, bold = true)
     gap(c, 8)
@@ -673,8 +694,9 @@ internal fun MainActivity.webHome(c: LinearLayout) {
         row(block, "globe", l("Saytlarni himoyalash", "Сайтларни ҳимоялаш", "Защита сайтов", "Protect websites"),
             { if (Prefs.isPaused(this)) l("Vaqtincha to‘xtagan", "Вақтинча тўхтаган", "Приостановлена", "Paused")
             else if (vpnLive()) l("Yoqilgan", "Ёқилган", "Включена", "On")
+            else if (vpnWaiting()) l("Internet kutilmoqda", "Интернет кутилмоқда", "Ожидание сети", "Waiting for internet")
             else l("O‘chirilgan", "Ўчирилган", "Выключена", "Off") },
-            checked = { vpnLive() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() })
+            checked = { vpnLive() || vpnWaiting() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() })
         gap(block, 10)
         add(block, l("QALQON brauzer va messenjerlardagi sayt manzillarini tekshiradi.",
             "QALQON браузер ва мессенжерлардаги сайт манзилларини текширади.",
@@ -715,9 +737,7 @@ internal fun MainActivity.webHome(c: LinearLayout) {
             checked = { Prefs.aiPhishingProtection(this) }, onSwitch = { enabled ->
                 if (enabled) {
                     Prefs.setAiPhishingProtection(this, true)
-                    if (vpnLive()) AiPhishingStore.preloadAsync(this) {
-                        runOnUiThread { if (!isFinishing && !isDestroyed && page == "web_home") refreshProtection() }
-                    }
+                    if (vpnLive()) ensureAiPreloadCallback()
                     refreshProtection()
                 } else {
                     AlertDialog.Builder(this)
@@ -775,8 +795,10 @@ internal fun MainActivity.dns(c: LinearLayout) {
                 "Временно приостановлена", "Temporarily paused")
             else if (vpnLive()) l("Saytlar tekshirilmoqda", "Сайтлар текширилмоқда",
                 "Сайты проверяются", "Checking websites")
+            else if (vpnWaiting()) l("Internet kutilmoqda — avtomatik ulanadi", "Интернет кутилмоқда — автоматик уланади",
+                "Ожидание сети — подключится автоматически", "Waiting for internet — connects automatically")
             else l("O‘chirilgan", "Ўчирилган", "Выключена", "Off") },
-            checked = { vpnLive() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() })
+            checked = { vpnLive() || vpnWaiting() }, onSwitch = { if (it) requestVpnConsent() else confirmStopVpn() })
         gap(block, 12)
         add(block, l("QALQON brauzerlar va messenjerlarda ochiladigan saytlarni tekshirishga yordam beradi. Boshqa ilovalar odatdagidek ishlaydi.",
             "QALQON браузер ва мессенжерларда очиладиган сайтларни текширишга ёрдам беради. Бошқа иловалар одатдагидек ишлайди.",
@@ -828,9 +850,7 @@ internal fun MainActivity.dns(c: LinearLayout) {
     }
     card(c) { block ->
         if (vpnLive() && Prefs.aiPhishingProtection(this) && AiPhishingStore.status() == AiPhishingStore.Status.LOADING) {
-            AiPhishingStore.preloadAsync(this) {
-                runOnUiThread { if (!isFinishing && !isDestroyed && page == "dns") refreshProtection() }
-            }
+            ensureAiPreloadCallback()
         }
         row(block, "shield", l("Oflayn AI firibgarlik himoyasi", "Офлайн AI фирибгарлик ҳимояси",
             "Офлайн AI-защита от фишинга", "Offline AI phishing shield"),
@@ -960,22 +980,31 @@ internal fun MainActivity.vpnExclusions(c: LinearLayout) {
             "Загружается список приложений…", "Loading apps…"), 14f, muted = true)
     }
     val appCtx = applicationContext
-    var loading = false
+    val actRef = WeakReference(this)
+    val scrollChildRef = WeakReference(c)
+    val contentRef = WeakReference(content)
+    val mainHandler = handler
+    val loading = AtomicBoolean(false)
     fun refresh() {
-        if (loading) return
-        loading = true
+        if (!loading.compareAndSet(false, true)) return
         Thread({
-            val loaded = runCatching {
-                installedVpnRows(appCtx, messengersOnly = false)
-            }.getOrDefault(emptyList())
-            runOnUiThread {
-                loading = false
-                if (!isDestroyed && !isFinishing && activeScroll?.getChildAt(0) === c && loaded != exclusionApps) {
-                    exclusionApps = loaded
-                    refreshProtectionViews.clear()
-                    content.removeAllViews()
-                    showExclusionRows(content, loaded)
+            try {
+                val loaded = runCatching {
+                    installedVpnRows(appCtx, messengersOnly = false)
+                }.getOrDefault(emptyList())
+                mainHandler.post {
+                    val act = actRef.get() ?: return@post
+                    val rootContent = scrollChildRef.get() ?: return@post
+                    val target = contentRef.get() ?: return@post
+                    if (!act.isDestroyed && !act.isFinishing && act.activeScroll?.getChildAt(0) === rootContent && loaded != act.exclusionApps) {
+                        act.exclusionApps = loaded
+                        act.refreshProtectionViews.clear()
+                        target.removeAllViews()
+                        act.showExclusionRows(target, loaded)
+                    }
                 }
+            } finally {
+                loading.set(false)
             }
         }, "QALQON-ExclusionsLoad").apply { isDaemon = true }.start()
     }
@@ -1146,26 +1175,35 @@ internal fun MainActivity.messengerQuad9(c: LinearLayout) {
     }
 
     val appCtx = applicationContext
-    var loading = false
+    val actRef = WeakReference(this)
+    val scrollChildRef = WeakReference(c)
+    val contentRef = WeakReference(content)
+    val mainHandler = handler
+    val loading = AtomicBoolean(false)
     fun refresh() {
-        if (loading) return
-        loading = true
+        if (!loading.compareAndSet(false, true)) return
         Thread({
-            val loaded = runCatching {
-                installedVpnRows(appCtx, messengersOnly = true)
-            }.getOrDefault(emptyList())
-            runOnUiThread {
-                loading = false
-                if (!isDestroyed && !isFinishing && activeScroll?.getChildAt(0) === c && loaded != messengerQuad9Apps) {
-                    val hadCache = messengerQuad9Apps != null
-                    messengerQuad9Apps = loaded
-                    if (hadCache) {
-                        render()
-                    } else {
-                        content.removeAllViews()
-                        showMessengerQuad9Rows(content, loaded)
+            try {
+                val loaded = runCatching {
+                    installedVpnRows(appCtx, messengersOnly = true)
+                }.getOrDefault(emptyList())
+                mainHandler.post {
+                    val act = actRef.get() ?: return@post
+                    val rootContent = scrollChildRef.get() ?: return@post
+                    val target = contentRef.get() ?: return@post
+                    if (!act.isDestroyed && !act.isFinishing && act.activeScroll?.getChildAt(0) === rootContent && loaded != act.messengerQuad9Apps) {
+                        val hadCache = act.messengerQuad9Apps != null
+                        act.messengerQuad9Apps = loaded
+                        if (hadCache) {
+                            act.render()
+                        } else {
+                            target.removeAllViews()
+                            act.showMessengerQuad9Rows(target, loaded)
+                        }
                     }
                 }
+            } finally {
+                loading.set(false)
             }
         }, "QALQON-MessengerQuad9Load").apply { isDaemon = true }.start()
     }

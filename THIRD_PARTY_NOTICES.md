@@ -26,9 +26,9 @@ QALQON's application source code is licensed under the **GNU General Public Lice
 
 ---
 
-## 2. Offline AI Phishing Model (`FUSION-3`) — Compiled App Releases Only
+## 2. Offline AI Phishing Model (`FUSION-5.3`) — Compiled App Releases Only
 
-Compiled QALQON app releases bundle the offline **FUSION-3** (`fusion3_infra_residual_oof`) domain phishing detection model (`app/src/main/assets/ai_model/model_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `infra_taxonomy.json`, and companion feature artifacts). All `app/src/main/assets/ai_model/` artifacts are **bundled in compiled releases only and intentionally excluded from this public source-only GitHub beta repository**, and are not covered by GPL-3.0. In compiled releases, all inference runs 100% locally on-device using only normalized domain strings. The following datasets and open-source specifications were used to train or package its runtime tables:
+Compiled QALQON app releases bundle the offline **FUSION-5.3** (`fusion5_3_compact_int8`) domain phishing detection model (`app/src/main/assets/ai_model/fusion5_3_compact_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `infra_taxonomy.json`, `infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`, and companion feature artifacts). All `app/src/main/assets/ai_model/` artifacts are **bundled in compiled releases only and intentionally excluded from this public source-only GitHub beta repository**, and are not covered by GPL-3.0. In compiled releases, all inference runs 100% locally on-device using only normalized domain strings. The following datasets and open-source specifications were used to train or package its runtime tables:
 
 - **PhiUSIIL Phishing URL Dataset** — Arvind Prasad & Shalini Chandra, UCI Machine Learning Repository. Licensed under Creative Commons Attribution 4.0 International (**CC BY 4.0**) — <https://creativecommons.org/licenses/by/4.0/>. Only normalized domain hostnames were used during training.
 - **Phishing.Database ACTIVE** — Mitchell Krog, Nissar Chababy, and Phishing.Database Contributors (<https://github.com/Phishing-Database/Phishing.Database>), **MIT License**:

@@ -300,6 +300,7 @@ internal fun MainActivity.segmentedChoices(
  *  during measurement, so changing its orientation is not reliable.
  */
 internal fun MainActivity.styleDialog(dialog: AlertDialog) {
+    trackDialog(dialog)
     dialog.window?.protectTouches()
     dialog.window?.setBackgroundDrawable(UiKit.shape(p.card, dp(24).toFloat(), p.border))
     dialog.findViewById<TextView>(android.R.id.message)?.apply {
@@ -378,7 +379,7 @@ internal fun MainActivity.styleDialog(dialog: AlertDialog) {
 
 /** Warning stays actionable: users can inspect the actual findings before dismissing it. */
 internal fun MainActivity.showThreatWarning(heading: String, detail: String, destination: String = "file_result") {
-    if (isFinishing) return
+    if (isFinishing || isDestroyed) return
     val panel = UiKit.stack(this, 22).apply {
         background = UiKit.shape(p.card, dp(24).toFloat())
     }
@@ -424,6 +425,8 @@ internal fun MainActivity.showThreatWarning(heading: String, detail: String, des
     dialog.window?.setGravity(Gravity.CENTER)
     dialog.window?.setWindowAnimations(0)
     dialog.window?.protectTouches()
+    trackDialog(dialog)
+    if (isFinishing || isDestroyed) return
     dialog.show()
     dialog.window?.setLayout((resources.displayMetrics.widthPixels * .88f).toInt(),
         ViewGroup.LayoutParams.WRAP_CONTENT)

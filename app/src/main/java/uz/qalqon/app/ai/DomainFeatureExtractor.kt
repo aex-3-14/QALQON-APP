@@ -1,6 +1,10 @@
 package uz.qalqon.app.ai
 
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import kotlin.math.ln
 import kotlin.math.sqrt
 
@@ -205,7 +209,72 @@ internal class DomainFeatureExtractor(
         val brandLure: BrandAndLureAnalyzer.BrandLureResult
     )
 
+    /**
+     * Reusable direct native buffers for zero-LOS-allocation, zero-heap-copy ONNX inference.
+     * Sparse text/body vectors are cleared using only touched indices (~100 writes vs 384 KiB memset).
+     */
+    internal class FeatureWorkspace {
+        val textBuf: FloatBuffer = ByteBuffer.allocateDirect(Fusion2Encoders.TEXT_BINS * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val bodyBuf: FloatBuffer = ByteBuffer.allocateDirect(Fusion2Encoders.BODY_BINS * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val structBuf: FloatBuffer = ByteBuffer.allocateDirect(141 * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val charBuf: LongBuffer = ByteBuffer.allocateDirect(Fusion2Encoders.CHAR_MAX_LEN * 8)
+            .order(ByteOrder.nativeOrder()).asLongBuffer()
+        val infraBuf: FloatBuffer = ByteBuffer.allocateDirect(InfraFeatureExtractor.INFRA_FEATURE_COUNT * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        val structArray = FloatArray(141)
+        val doubleScratch = DoubleArray(141)
+        val textDirty = ArrayList<Int>(256)
+        val bodyDirty = ArrayList<Int>(256)
+
+        fun reset() {
+            for (i in textDirty.indices) textBuf.put(textDirty[i], 0.0f)
+            textDirty.clear()
+            for (i in bodyDirty.indices) bodyBuf.put(bodyDirty[i], 0.0f)
+            bodyDirty.clear()
+            doubleScratch.fill(0.0)
+            textBuf.position(0).limit(Fusion2Encoders.TEXT_BINS)
+            bodyBuf.position(0).limit(Fusion2Encoders.BODY_BINS)
+            structBuf.position(0).limit(141)
+            charBuf.position(0).limit(Fusion2Encoders.CHAR_MAX_LEN)
+            infraBuf.position(0).limit(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
+        }
+    }
+
+    data class ExtractedMeta(
+        val parsed: PslParser.ParsedDomain,
+        val brandLure: BrandAndLureAnalyzer.BrandLureResult
+    )
+
     fun extract(norm: BrandAndLureAnalyzer.NormalizedDomain): ExtractedFeatures {
+        val ws = FeatureWorkspace()
+        val meta = extractInto(norm, ws)
+        val textVec = FloatArray(Fusion2Encoders.TEXT_BINS)
+        val bodyVec = FloatArray(Fusion2Encoders.BODY_BINS)
+        val charIds = LongArray(Fusion2Encoders.CHAR_MAX_LEN)
+        val infraVec = FloatArray(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
+        ws.textBuf.position(0); ws.textBuf.get(textVec)
+        ws.bodyBuf.position(0); ws.bodyBuf.get(bodyVec)
+        ws.charBuf.position(0); ws.charBuf.get(charIds)
+        ws.infraBuf.position(0); ws.infraBuf.get(infraVec)
+        return ExtractedFeatures(
+            text = textVec,
+            structure = ws.structArray.copyOf(),
+            bodyText = bodyVec,
+            charIds = charIds,
+            infraFeatures = infraVec,
+            parsed = meta.parsed,
+            brandLure = meta.brandLure
+        )
+    }
+
+    internal fun extractInto(
+        norm: BrandAndLureAnalyzer.NormalizedDomain,
+        ws: FeatureWorkspace
+    ): ExtractedMeta {
+        ws.reset()
         val parsed = psl.parse(norm.asciiFqdn)
         val fqdn = parsed.fqdn.ifEmpty { norm.asciiFqdn }
         val sld = parsed.sld
@@ -214,7 +283,7 @@ internal class DomainFeatureExtractor(
         val body = if (sub.isNotEmpty()) "$sub.$sld" else sld
         val bodyNoDots = body.replace(".", "")
 
-        val f = DoubleArray(141)
+        val f = ws.doubleScratch
 
         // ==================== 1. LEXICAL ENGINE (58 features: 0..57) ====================
         val bLen = maxOf(bodyNoDots.length, 1).toDouble()
@@ -589,18 +658,25 @@ internal class DomainFeatureExtractor(
         System.arraycopy(br.brandFeatures, 0, f, 98, 20)
         System.arraycopy(br.multilingualFeatures, 0, f, 118, 23)
 
-        val structFloat = FloatArray(141) { i -> f[i].toFloat() }
-        val textVec = Fusion2Encoders.encodeText(norm.asciiFqdn)
-        val bodyVec = Fusion2Encoders.encodeBodyText(parsed)
-        val charIds = Fusion2Encoders.encodeCharIds(parsed)
+        val structFloat = ws.structArray
+        for (i in 0 until 141) {
+            val v = f[i].toFloat()
+            structFloat[i] = v
+            ws.structBuf.put(i, v)
+        }
+        ws.structBuf.position(0).limit(141)
+        Fusion2Encoders.encodeTextInto(norm.asciiFqdn, ws.textBuf, ws.textDirty)
+        ws.textBuf.position(0).limit(Fusion2Encoders.TEXT_BINS)
+        Fusion2Encoders.encodeBodyTextInto(parsed, ws.bodyBuf, ws.bodyDirty)
+        ws.bodyBuf.position(0).limit(Fusion2Encoders.BODY_BINS)
+        Fusion2Encoders.encodeCharIdsInto(parsed, ws.charBuf)
+        ws.charBuf.position(0).limit(Fusion2Encoders.CHAR_MAX_LEN)
         val infraVec = infraExtractor.extract(norm, parsed, structFloat)
+        ws.infraBuf.position(0).limit(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
+        ws.infraBuf.put(infraVec)
+        ws.infraBuf.position(0).limit(InfraFeatureExtractor.INFRA_FEATURE_COUNT)
 
-        return ExtractedFeatures(
-            text = textVec,
-            structure = structFloat,
-            bodyText = bodyVec,
-            charIds = charIds,
-            infraFeatures = infraVec,
+        return ExtractedMeta(
             parsed = parsed,
             brandLure = br
         )

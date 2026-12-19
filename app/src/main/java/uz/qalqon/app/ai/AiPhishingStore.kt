@@ -1,19 +1,22 @@
 package uz.qalqon.app.ai
 
+import android.app.AlarmManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.PowerManager
+import android.os.SystemClock
 import uz.qalqon.app.core.DebugLog
 import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android asset loader and swift offload/reload singleton manager for the offline FUSION-3 AI phishing model.
@@ -69,6 +72,92 @@ internal class ScreenOffOffloadController(
     }
 }
 
+internal class IdleOffloadController(
+    private val scheduleTimer: (delayMs: Long, task: () -> Unit) -> (() -> Unit)?,
+    private val scheduleAlarm: (delayMs: Long, task: () -> Unit) -> (() -> Unit)?,
+    private val tryOffloadIfIdle: () -> Boolean,
+    private val isWeightsLoaded: () -> Boolean,
+    private val remainingIdleMs: () -> Long
+) {
+    private val lock = Any()
+    private var cancelTimer: (() -> Unit)? = null
+    private var cancelAlarm: (() -> Unit)? = null
+    private var generation = 0L
+    private var armed = false
+
+    fun isArmed(): Boolean = synchronized(lock) { armed }
+
+    fun schedule(delayMs: Long) {
+        val boundedDelayMs = delayMs.coerceAtLeast(1_000L)
+        val prevTimer: (() -> Unit)?
+        val prevAlarm: (() -> Unit)?
+        val ticket: Long
+        synchronized(lock) {
+            prevTimer = cancelTimer
+            prevAlarm = cancelAlarm
+            cancelTimer = null
+            cancelAlarm = null
+            ticket = ++generation
+            armed = true
+        }
+        prevTimer?.invoke()
+        prevAlarm?.invoke()
+        val newTimer = scheduleTimer(boundedDelayMs) { handleFire(ticket) }
+        val newAlarm = scheduleAlarm(boundedDelayMs) { handleFire(ticket) }
+        var staleTimer: (() -> Unit)? = null
+        var staleAlarm: (() -> Unit)? = null
+        synchronized(lock) {
+            if (generation == ticket && armed) {
+                cancelTimer = newTimer
+                cancelAlarm = newAlarm
+                if (newTimer == null && newAlarm == null) {
+                    armed = false
+                }
+            } else {
+                staleTimer = newTimer
+                staleAlarm = newAlarm
+            }
+        }
+        staleTimer?.invoke()
+        staleAlarm?.invoke()
+    }
+
+    fun cancel() {
+        val prevTimer: (() -> Unit)?
+        val prevAlarm: (() -> Unit)?
+        synchronized(lock) {
+            generation++
+            armed = false
+            prevTimer = cancelTimer
+            prevAlarm = cancelAlarm
+            cancelTimer = null
+            cancelAlarm = null
+        }
+        prevTimer?.invoke()
+        prevAlarm?.invoke()
+    }
+
+    private fun handleFire(ticket: Long) {
+        val otherTimer: (() -> Unit)?
+        val otherAlarm: (() -> Unit)?
+        synchronized(lock) {
+            if (generation != ticket || !armed) return
+            armed = false
+            otherTimer = cancelTimer
+            otherAlarm = cancelAlarm
+            cancelTimer = null
+            cancelAlarm = null
+        }
+        otherTimer?.invoke()
+        otherAlarm?.invoke()
+        if (tryOffloadIfIdle() || !isWeightsLoaded()) return
+        val stillCurrent = synchronized(lock) { generation == ticket }
+        if (stillCurrent) {
+            schedule(remainingIdleMs().coerceAtLeast(1_000L))
+        }
+    }
+}
+
 object AiPhishingStore {
     enum class Status { LOADING, READY, UNAVAILABLE }
 
@@ -77,14 +166,13 @@ object AiPhishingStore {
     const val SCREEN_OFF_OFFLOAD_MS = 30_000L
 
     private val gate = Any()
-    private val timerLock = Any()
     private val preloadStarted = AtomicBoolean(false)
     private val lastLoggedLoadCount = AtomicInteger(0)
+    private val offloadEpoch = AtomicLong(0L)
 
     @Volatile private var loaded: PhishingDomainClassifier? = null
     @Volatile private var currentStatus: Status = Status.LOADING
     @Volatile private var failureReason: String? = null
-    @Volatile private var idleTask: ScheduledFuture<*>? = null
     @Volatile private var cachedBundledVersion: String? = null
     @Volatile private var appContextRef: Context? = null
 
@@ -94,6 +182,54 @@ object AiPhishingStore {
             priority = Thread.MIN_PRIORITY
         }
     }
+
+    private val idleOffloadController = IdleOffloadController(
+        scheduleTimer = { delayMs, task ->
+            val future = runCatching {
+                idleScheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+            }.getOrNull()
+            future?.let { f -> { f.cancel(false) } }
+        },
+        scheduleAlarm = { delayMs, task ->
+            val am = appContextRef?.getSystemService(AlarmManager::class.java)
+            if (am == null) {
+                null
+            } else {
+                val listener = AlarmManager.OnAlarmListener {
+                    runCatching { idleScheduler.execute(task) }
+                }
+                val scheduled = runCatching {
+                    am.set(
+                        AlarmManager.ELAPSED_REALTIME,
+                        SystemClock.elapsedRealtime() + delayMs,
+                        "QALQON-AiIdle",
+                        listener,
+                        null
+                    )
+                }.isSuccess
+                if (scheduled) {
+                    { runCatching { am.cancel(listener) } }
+                } else null
+            }
+        },
+        tryOffloadIfIdle = {
+            val classifier = loaded
+            val elapsedMs = classifier?.maybeOffloadIfIdleMs(DEFAULT_IDLE_OFFLOAD_MS)
+            if (classifier != null && elapsedMs != null) {
+                cancelScreenOffOffload()
+                appContextRef?.let { appCtx ->
+                    DebugLog.info(
+                        appCtx,
+                        "AiModel",
+                        "Auto-offloaded idle offline phishing ML weights after ${DEFAULT_IDLE_OFFLOAD_MS / 1000}s (offload#${classifier.offloadCount}, cache=${classifier.cacheSize}) in ${elapsedMs}ms"
+                    )
+                }
+                true
+            } else false
+        },
+        isWeightsLoaded = { loaded?.isWeightsLoaded == true },
+        remainingIdleMs = { loaded?.remainingIdleMs(DEFAULT_IDLE_OFFLOAD_MS) ?: 0L }
+    )
 
     private val screenOffController = ScreenOffOffloadController(
         scheduleTask = { delayMs, task ->
@@ -148,6 +284,9 @@ object AiPhishingStore {
      * Initializes and verifies the offline phishing model asynchronously, including
      * SHA-256 verification and a real warmup inference before reporting READY.
      */
+    private const val MAX_PRELOAD_WAITERS = 32
+    private val preloadWaiters = ArrayList<() -> Unit>()
+
     fun preloadAsync(c: Context, onLoaded: (() -> Unit)? = null) {
         if (currentStatus == Status.READY || currentStatus == Status.UNAVAILABLE) {
             onLoaded?.invoke()
@@ -155,24 +294,32 @@ object AiPhishingStore {
         }
         val appCtx = c.applicationContext
         appContextRef = appCtx
-        if (!preloadStarted.compareAndSet(false, true)) {
-            if (onLoaded != null) {
-                Thread({
-                    ensureReady(appCtx)
-                    onLoaded()
-                }, "QALQON-AiModelWait").apply {
-                    isDaemon = true
-                    priority = Thread.NORM_PRIORITY
-                }.start()
+        val shouldStartLoader = synchronized(preloadWaiters) {
+            if (currentStatus == Status.READY || currentStatus == Status.UNAVAILABLE) {
+                null
+            } else {
+                if (onLoaded != null && preloadWaiters.size < MAX_PRELOAD_WAITERS) {
+                    preloadWaiters.add(onLoaded)
+                }
+                preloadStarted.compareAndSet(false, true)
             }
+        }
+        if (shouldStartLoader == null) {
+            onLoaded?.invoke()
             return
         }
+        if (!shouldStartLoader) return
         Thread({
             try {
                 ensureReady(appCtx)
-                onLoaded?.invoke()
             } finally {
-                if (currentStatus == Status.LOADING) preloadStarted.set(false)
+                val callbacks = synchronized(preloadWaiters) {
+                    if (currentStatus == Status.LOADING) preloadStarted.set(false)
+                    preloadWaiters.toList().also { preloadWaiters.clear() }
+                }
+                for (cb in callbacks) {
+                    runCatching { cb() }
+                }
             }
         }, "QALQON-AiModelInit").apply {
             isDaemon = true
@@ -199,8 +346,9 @@ object AiPhishingStore {
             val startMs = System.currentTimeMillis()
             val classifier = runCatching {
                 PhishingDomainClassifier.load(
-                    lazyLoad = false,
-                    openMappedAsset = { fileName -> openMappedBundledAsset(appCtx, fileName) }
+                    lazyLoad = true,
+                    openMappedAsset = { fileName -> openMappedBundledAsset(appCtx, fileName) },
+                    clockMs = SystemClock::elapsedRealtime
                 ) { fileName ->
                     openBundledAsset(appCtx, fileName)
                 }
@@ -208,10 +356,6 @@ object AiPhishingStore {
                 markUnavailableLocked(appCtx, "Failed initializing offline phishing AI model", err)
             }.getOrNull()
             if (classifier != null) {
-                if (!classifier.isModelVerified) {
-                    markUnavailableLocked(appCtx, "Offline phishing AI model failed warmup verification", null)
-                    return@synchronized null
-                }
                 loaded = classifier
                 lastLoggedLoadCount.set(classifier.loadCount)
                 currentStatus = Status.READY
@@ -220,9 +364,8 @@ object AiPhishingStore {
                 DebugLog.info(
                     appCtx,
                     "AiModel",
-                    "Verified and warmed up offline phishing model ${classifier.bundleVersion} (ORT ${classifier.ortVersion}, blocklist=${classifier.localBlocklistSize}) in ${elapsed}ms"
+                    "Initialized lightweight offline phishing shell ${classifier.bundleVersion} (ORT ${classifier.ortVersion}, blocklist=${classifier.localBlocklistSize}, lazy weights) in ${elapsed}ms"
                 )
-                scheduleIdleOffload(appCtx)
             }
             classifier
         }
@@ -245,12 +388,18 @@ object AiPhishingStore {
         val appCtx = c.applicationContext
         val classifier = ensureReady(appCtx) ?: return null
         if (!classifier.isWeightsLoaded) {
+            val startEpoch = offloadEpoch.get()
             val loadResult = runCatching { classifier.loadWeightsDetailed() }
                 .onFailure { err ->
                     markUnavailable(appCtx, "Failed loading offline phishing ML weights", err)
                 }.getOrNull() ?: return null
             if (!classifier.isModelVerified) {
                 markUnavailable(appCtx, "Offline phishing AI model failed integrity verification", null)
+                return null
+            }
+            if (offloadEpoch.get() != startEpoch) {
+                // An explicit offload (user_disabled / vpn_stopped) raced with this load.
+                offload(appCtx, reason = "user_disabled_pending")
                 return null
             }
             if (loadResult.loadedNow && classifier.isWeightsLoaded && tryMarkLoadLogged(loadResult.loadNumber)) {
@@ -320,8 +469,7 @@ object AiPhishingStore {
         val classifier = loaded ?: return
         if (classifier.isWeightsLoaded) {
             classifier.touchAccess()
-            val task = idleTask
-            if (task == null || task.isDone || task.isCancelled) {
+            if (!idleOffloadController.isArmed()) {
                 scheduleIdleOffload(c.applicationContext)
             }
         }
@@ -351,6 +499,9 @@ object AiPhishingStore {
      * thresholds, local blocklist, and LRU prediction cache intact.
      */
     fun offload(c: Context?, reason: String = "manual"): Boolean {
+        if (reason == "user_disabled" || reason == "vpn_stopped") {
+            offloadEpoch.incrementAndGet()
+        }
         cancelIdleOffload()
         cancelScreenOffOffload()
         val classifier = loaded ?: return false
@@ -371,7 +522,8 @@ object AiPhishingStore {
     @Suppress("DEPRECATION")
     fun onTrimMemory(c: Context, level: Int, vpnActive: Boolean) {
         val shouldOffload = when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> true
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> true
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE -> true
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && !vpnActive -> true
             else -> false
         }
@@ -381,32 +533,12 @@ object AiPhishingStore {
     }
 
     private fun scheduleIdleOffload(appCtx: Context, delayMs: Long = DEFAULT_IDLE_OFFLOAD_MS) {
-        val boundedDelayMs = delayMs.coerceAtLeast(1_000L)
-        synchronized(timerLock) {
-            idleTask?.cancel(false)
-            idleTask = runCatching {
-                idleScheduler.schedule({
-                    val classifier = loaded ?: return@schedule
-                    if (classifier.maybeOffloadIfIdle(DEFAULT_IDLE_OFFLOAD_MS)) {
-                        DebugLog.info(
-                            appCtx,
-                            "AiModel",
-                            "Auto-offloaded idle offline phishing ML weights after ${DEFAULT_IDLE_OFFLOAD_MS / 1000}s (offload#${classifier.offloadCount}, cache=${classifier.cacheSize})"
-                        )
-                    } else if (classifier.isWeightsLoaded) {
-                        val remaining = classifier.remainingIdleMs(DEFAULT_IDLE_OFFLOAD_MS).coerceAtLeast(1_000L)
-                        scheduleIdleOffload(appCtx, remaining)
-                    }
-                }, boundedDelayMs, TimeUnit.MILLISECONDS)
-            }.getOrNull()
-        }
+        appContextRef = appCtx.applicationContext
+        idleOffloadController.schedule(delayMs)
     }
 
     private fun cancelIdleOffload() {
-        synchronized(timerLock) {
-            idleTask?.cancel(false)
-            idleTask = null
-        }
+        idleOffloadController.cancel()
     }
 
     /**
@@ -431,18 +563,23 @@ object AiPhishingStore {
      * [AssetManager.openFd] + [FileChannel.map], closing the file descriptor immediately
      * after creating the mapping.
      */
+    // Cache a single read-only mmap per immutable asset so offload/reload cycles
+    // never exhaust 32-bit virtual address space with duplicate mappings.
+    private val mappedAssetCache = ConcurrentHashMap<String, ByteBuffer>()
+
     internal fun openMappedBundledAsset(context: Context, fileName: String): ByteBuffer {
         val path = "$ASSET_DIR/$fileName"
+        mappedAssetCache[path]?.let { return it.duplicate() }
         val afd = context.assets.openFd(path)
         var stream: FileInputStream? = null
-        try {
+        val mapped = try {
             val startOffset = afd.startOffset
             val length = afd.declaredLength
             check(startOffset >= 0L && length > 0L) {
                 "Invalid AssetFileDescriptor range ($startOffset, $length) for $path"
             }
             stream = afd.createInputStream()
-            return stream.channel.map(FileChannel.MapMode.READ_ONLY, startOffset, length)
+            stream.channel.map(FileChannel.MapMode.READ_ONLY, startOffset, length)
         } finally {
             if (stream != null) {
                 runCatching { stream.close() }
@@ -450,5 +587,7 @@ object AiPhishingStore {
                 runCatching { afd.close() }
             }
         }
+        val existing = mappedAssetCache.putIfAbsent(path, mapped)
+        return (existing ?: mapped).duplicate()
     }
 }

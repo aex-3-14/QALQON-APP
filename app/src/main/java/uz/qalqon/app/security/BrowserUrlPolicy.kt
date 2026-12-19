@@ -85,16 +85,92 @@ internal object BrowserUrlPolicy {
     ): Boolean =
         accepted && guardEnabled && !paused && webProtectionEnabled && vpnRunning && !excludedApp
 
+    private val VERIFIED_BROWSER_FALLBACK_IDS: List<String> = listOf(
+        "url_bar",
+        "url_bar_title",
+        "mozac_browser_toolbar_url_view",
+        "location_bar_edit_text",
+        "location_bar_url",
+        "location_bar_text",
+        "bro_omnibar_address_title_text",
+        "bro_omnibar_address_edit_text",
+        "url_field",
+        "address_bar_edit_text",
+        "address_bar",
+        "address_bar_text",
+        "addressbar_url",
+        "omnibarTextInput",
+        "omnibar_text",
+        "omnibar_url",
+        "toolbar_url",
+        "browser_url_bar",
+        "url_text",
+        "url_input",
+        "url_view",
+        "et_url",
+        "tv_url"
+    )
+
     fun urlBarViewIds(packageName: String, verifiedBrowser: Boolean = false): List<String> =
         URL_BAR_VIEW_IDS[packageName] ?: if (verifiedBrowser) {
-            listOf("url_bar", "mozac_browser_toolbar_url_view", "location_bar_edit_text",
-                "url_field", "address_bar_edit_text", "omnibarTextInput").map { "$packageName:id/$it" }
+            VERIFIED_BROWSER_FALLBACK_IDS.map { "$packageName:id/$it" }
         } else emptyList()
+
+    fun shouldAcceptBrowserIntent(
+        hasBrowsableCategory: Boolean,
+        authorityCount: Int,
+        pathCount: Int,
+        handlesHttpOrHttps: Boolean
+    ): Boolean = hasBrowsableCategory && authorityCount == 0 && pathCount == 0 && handlesHttpOrHttps
 
     fun usesComposeToolbar(packageName: String, verifiedBrowser: Boolean = false): Boolean =
         packageName in mozillaBrowsers || (verifiedBrowser && packageName !in URL_BAR_VIEW_IDS)
 
     fun isComposeUrlTag(id: String?): Boolean = id in composeUrlTags
+
+    /**
+     * Rate-limits expensive 23-ID fallback lookups and 96-node Compose tree walks
+     * during rapid content/scroll events while keeping window transitions immediate.
+     */
+    class FallbackProbeBackoff(
+        private val baseCooldownMs: Long = 1_500L,
+        private val maxCooldownMs: Long = 3_000L
+    ) {
+        private var lastMissAtMs: Long = -1L
+        private var consecutiveMisses: Int = 0
+        private var lastPkg: String = ""
+
+        fun shouldRunFallback(pkg: String, isStateChange: Boolean, nowMs: Long): Boolean {
+            if (isStateChange || pkg != lastPkg) {
+                lastPkg = pkg
+                lastMissAtMs = -1L
+                consecutiveMisses = 0
+                return true
+            }
+            if (lastMissAtMs < 0L) return true
+            val cooldown = if (consecutiveMisses >= 2) maxCooldownMs else baseCooldownMs
+            return nowMs < lastMissAtMs || (nowMs - lastMissAtMs) >= cooldown
+        }
+
+        fun recordOutcome(pkg: String, foundUrlBar: Boolean, nowMs: Long) {
+            if (foundUrlBar) {
+                if (pkg == lastPkg) {
+                    lastMissAtMs = -1L
+                    consecutiveMisses = 0
+                }
+                return
+            }
+            lastPkg = pkg
+            lastMissAtMs = nowMs
+            consecutiveMisses = (consecutiveMisses + 1).coerceAtMost(10)
+        }
+
+        fun reset() {
+            lastMissAtMs = -1L
+            consecutiveMisses = 0
+            lastPkg = ""
+        }
+    }
 
     data class ExtractedHost(
         val asciiHost: String,
@@ -438,6 +514,52 @@ internal object BrowserUrlPolicy {
             synchronized(lock) {
                 dismissedHostByPackage.clear()
             }
+        }
+    }
+
+    /**
+     * Prevents premature GLOBAL_ACTION_HOME jumps when leaving a flagged website.
+     * Waits long enough for browser back animations/redirects, retries Back once if
+     * still stuck on the same domain, and only falls back to Home if both Back attempts
+     * leave the user trapped on that exact domain.
+     */
+    internal object LeaveNavigationPolicy {
+        const val RECHECK_DELAY_MS = 800L
+        const val BACK_FAILED_RETRY_DELAY_MS = 250L
+        const val MAX_BACK_ATTEMPTS = 2
+
+        enum class Action { WAIT_RECHECK, RETRY_BACK, FALLBACK_HOME, DONE }
+
+        private fun normalizeHost(raw: String?): String =
+            raw?.trim()?.trimEnd('.')?.lowercase(Locale.ROOT).orEmpty()
+
+        private fun stripWww(host: String): String =
+            if (host.startsWith("www.") && host.count { it == '.' } >= 2) {
+                host.removePrefix("www.")
+            } else {
+                host
+            }
+
+        fun isSameHost(a: String?, b: String?): Boolean {
+            val normA = normalizeHost(a)
+            val normB = normalizeHost(b)
+            if (normA.isEmpty() || normB.isEmpty()) return false
+            if (normA == normB) return true
+            val bareA = stripWww(normA)
+            val bareB = stripWww(normB)
+            return bareA.isNotEmpty() && bareA == bareB
+        }
+
+        fun afterBackAction(backSucceeded: Boolean, attemptNumber: Int): Action = when {
+            backSucceeded -> Action.WAIT_RECHECK
+            attemptNumber < MAX_BACK_ATTEMPTS -> Action.RETRY_BACK
+            else -> Action.FALLBACK_HOME
+        }
+
+        fun afterRecheck(stillOnSameDomain: Boolean, attemptNumber: Int): Action = when {
+            !stillOnSameDomain -> Action.DONE
+            attemptNumber < MAX_BACK_ATTEMPTS -> Action.RETRY_BACK
+            else -> Action.FALLBACK_HOME
         }
     }
 }

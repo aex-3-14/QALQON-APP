@@ -268,23 +268,23 @@ internal class RawApkZipReader(apkFile: File) : Closeable {
 
     fun readEntryBytes(entry: RawZipEntry, maxBytes: Long = DEFAULT_MAX_ENTRY_BYTES): ByteArray {
         require(maxBytes >= 0L) { "maxBytes must be non-negative" }
-        val cappedExpected = entry.uncompressedSize.coerceIn(0L, maxBytes)
-        val initCap = minOf(maxOf(cappedExpected, 4096L), 256L * 1024L).toInt()
-        val out = ByteArrayOutputStream(initCap)
+        val maxInt = maxBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val acc = ExactByteAccumulator(
+            maxBytes = maxInt,
+            expectedSize = entry.uncompressedSize,
+            compressedSize = entry.compressedSize
+        )
         openEntryStream(entry).use { input ->
             val buffer = ByteArray(8192)
-            var total = 0L
             while (true) {
                 val n = input.read(buffer)
                 if (n < 0) break
-                total += n
-                if (total > maxBytes) {
+                if (!acc.append(buffer, 0, n)) {
                     throw ZipException("ZIP entry '${entry.name}' exceeds maximum safe size ($maxBytes bytes)")
                 }
-                out.write(buffer, 0, n)
             }
         }
-        return out.toByteArray()
+        return acc.takeExact()
     }
 
     override fun close() {
@@ -411,5 +411,68 @@ internal class RawApkZipReader(apkFile: File) : Closeable {
 
         fun openOrNull(apkFile: File): RawApkZipReader? =
             runCatching { RawApkZipReader(apkFile) }.getOrNull()
+    }
+}
+
+/**
+ * Single-buffer accumulator that avoids ByteArrayOutputStream's 2x growth + toByteArray()
+ * peak double-allocation when reading DEX/manifest payloads up to [maxBytes].
+ */
+internal class ExactByteAccumulator(
+    private val maxBytes: Int,
+    expectedSize: Long = -1L,
+    compressedSize: Long = -1L
+) {
+    private var buf: ByteArray
+    private var size = 0
+
+    init {
+        require(maxBytes >= 0) { "maxBytes must be non-negative" }
+        val initCap = computeInitialCapacity(maxBytes, expectedSize, compressedSize)
+        buf = if (initCap == 0) EMPTY else ByteArray(initCap)
+    }
+
+    val bytesRead: Int get() = size
+
+    fun append(src: ByteArray, off: Int, len: Int): Boolean {
+        if (len <= 0) return true
+        if (len > maxBytes - size) return false
+        val needed = size + len
+        if (needed > buf.size) {
+            val grown = (buf.size.toLong() + (buf.size.toLong() ushr 1)).coerceAtLeast(maxOf(needed.toLong(), 4096L))
+            val nextCap = minOf(maxBytes.toLong(), grown).toInt()
+            buf = buf.copyOf(nextCap)
+        }
+        System.arraycopy(src, off, buf, size, len)
+        size = needed
+        return true
+    }
+
+    /** Returns the backing array directly when exactly full and releases internal retention. */
+    fun takeExact(): ByteArray {
+        val current = buf
+        val currentSize = size
+        buf = EMPTY
+        size = 0
+        return if (currentSize == current.size) current else current.copyOf(currentSize)
+    }
+
+    companion object {
+        private val EMPTY = ByteArray(0)
+        private const val MIN_INIT_CAP = 4096
+        private const val DEFAULT_INIT_CAP = 256 * 1024
+
+        internal fun computeInitialCapacity(maxBytes: Int, expectedSize: Long, compressedSize: Long): Int {
+            if (maxBytes == 0) return 0
+            if (expectedSize <= 0L) return minOf(maxBytes, DEFAULT_INIT_CAP)
+            val safeCap = if (compressedSize > 0L) {
+                val boundedByRatio = if (compressedSize > Long.MAX_VALUE / 16L) maxBytes.toLong()
+                else maxOf(compressedSize * 16L, DEFAULT_INIT_CAP.toLong())
+                minOf(expectedSize, maxBytes.toLong(), boundedByRatio)
+            } else {
+                minOf(expectedSize, DEFAULT_INIT_CAP.toLong())
+            }
+            return safeCap.toInt().coerceIn(minOf(maxBytes, MIN_INIT_CAP), maxBytes)
+        }
     }
 }

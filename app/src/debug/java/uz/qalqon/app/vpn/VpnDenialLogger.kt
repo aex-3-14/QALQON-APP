@@ -69,6 +69,27 @@ internal class VpnDenialLogger {
         }
     }
 
+    fun logSessionBlock(
+        context: Context,
+        packet: PacketCodec.Request,
+        matchedRule: String?,
+        appLabelProvider: () -> String,
+        reason: String,
+        @Suppress("UNUSED_PARAMETER") sessionCount: Long
+    ) {
+        val now = System.currentTimeMillis()
+        val domain = PacketCodec.domain(packet.request).orEmpty().take(160)
+        val ruleNote = if (!matchedRule.isNullOrBlank() && matchedRule != domain) {
+            " (rule=${matchedRule.take(160)})"
+        } else ""
+        val suppressed = shouldEmitDebugDenialLog("SESSION", "$domain$ruleNote", now)
+        if (suppressed != null) {
+            val app = runCatching { appLabelProvider() }.getOrDefault("unknown").ifBlank { "unknown" }
+            val suffix = if (suppressed > 0) " (+$suppressed repeats suppressed)" else ""
+            DebugLog.info(context, "DNSPolicy", "$reason: $domain$ruleNote app=$app$suffix")
+        }
+    }
+
     fun logBypassReject(context: Context, packet: ByteArray, length: Int) {
         val dest = ResolverBypassRoutes.describeDestination(packet, length) ?: "unknown"
         val suppressed = shouldEmitDebugDenialLog("BYPASS", dest, System.currentTimeMillis())

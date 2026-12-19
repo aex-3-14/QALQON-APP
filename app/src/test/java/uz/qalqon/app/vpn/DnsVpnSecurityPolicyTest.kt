@@ -8,7 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 
 class DnsVpnSecurityPolicyTest {
@@ -857,5 +859,19 @@ class DnsVpnSecurityPolicyTest {
                 quickAiCheck = { error("Temporary bypass must skip AI") }
             )
         )
+    }
+
+    @Test
+    fun hardNetworkUnreachableExcludesTimeoutsWhileIsNetworkUnreachableIncludesBoth() {
+        assertTrue(Quad9Endpoints.isHardNetworkUnreachable(SocketException("sendto failed: ENETUNREACH (Network is unreachable)")))
+        assertTrue(Quad9Endpoints.isHardNetworkUnreachable(SocketException("ENETDOWN")))
+        assertTrue(Quad9Endpoints.isHardNetworkUnreachable(NoRouteToHostException("No route to host")))
+        assertTrue(Quad9Endpoints.isHardNetworkUnreachable(ConnectException("Network is unreachable")))
+        assertFalse(Quad9Endpoints.isHardNetworkUnreachable(SocketTimeoutException("connect timed out")))
+        assertFalse(Quad9Endpoints.isHardNetworkUnreachable(SocketException("Operation timed out")))
+
+        assertTrue(Quad9Endpoints.isNetworkUnreachable(SocketException("ENETUNREACH")))
+        assertTrue(Quad9Endpoints.isNetworkUnreachable(SocketTimeoutException("connect timed out")))
+        assertTrue(Quad9Endpoints.isNetworkUnreachable(SocketException("Operation timed out")))
     }
 }

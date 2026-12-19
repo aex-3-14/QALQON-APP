@@ -148,7 +148,8 @@ class ResumeReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent?.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
+        val action = intent?.action
+        if (action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
         if (Prefs.isPaused(context)) {
             PauseControl.schedule(context)
             Notifier.show(context,
@@ -165,6 +166,37 @@ class BootReceiver : BroadcastReceiver() {
                 PostInstallScanWorker.enqueue(context, bootReconcile = true)
             }
             ThreatUpdater.schedule(context)
+            if (Prefs.accepted(context) && Prefs.vpnAllowed(context) && !Prefs.isPaused(context)) {
+                try {
+                    if (VpnService.prepare(context) == null) {
+                        ContextCompat.startForegroundService(
+                            context,
+                            Intent(context, Quad9VpnService::class.java).setAction(Quad9VpnService.ACTION_START)
+                        )
+                        DebugLog.info(context, "Boot", "Auto-started VPN after $action")
+                    } else {
+                        Prefs.setVpnAllowed(context, false)
+                        Notifier.show(context,
+                            LocalText.of(context, "QALQON VPN ruxsati kerak", "QALQON VPN рухсати керак",
+                                "Требуется разрешение VPN QALQON", "QALQON VPN permission needed"),
+                            LocalText.of(context, "Saytlar himoyasini qayta yoqish uchun QALQONni oching.",
+                                "Сайтлар ҳимоясини қайта ёқиш учун QALQONни очинг.",
+                                "Откройте QALQON, чтобы снова включить защиту сайтов.",
+                                "Open QALQON to re-enable website protection."),
+                            Notifier.THREAT_ID, destination = "dns")
+                    }
+                } catch (e: Exception) {
+                    DebugLog.error(context, "Boot", "Android restricted automatic VPN start after $action", e)
+                    Notifier.show(context,
+                        LocalText.of(context, "QALQON VPN qayta yoqilishi kerak", "QALQON VPN қайта ёқилиши керак",
+                            "Нужно перезапустить VPN QALQON", "QALQON VPN restart needed"),
+                        LocalText.of(context, "Saytlar himoyasini yoqish uchun QALQONni oching.",
+                            "Сайтлар ҳимоясини ёқиш учун QALQONни очинг.",
+                            "Откройте QALQON, чтобы запустить защиту сайтов.",
+                            "Open QALQON to start website protection."),
+                        Notifier.THREAT_ID, destination = "dns")
+                }
+            }
         }
         Notifier.updateStatus(context)
     }

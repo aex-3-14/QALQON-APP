@@ -36,16 +36,26 @@ internal object Quad9Endpoints {
 
     fun ipv6TemporarilyUnavailable() = !networkIpv6Available || skipIpv6Until > System.currentTimeMillis()
 
-    fun isNetworkUnreachable(error: Throwable): Boolean {
+    fun isHardNetworkUnreachable(error: Throwable): Boolean {
         var current: Throwable? = error
         while (current != null) {
-            if (current is SocketTimeoutException || current is NoRouteToHostException) return true
+            if (current is NoRouteToHostException) return true
             val description = (current.message ?: "").lowercase()
             if ("enetunreach" in description || "network is unreachable" in description ||
                 "ehostunreach" in description || "eaddrnotavail" in description ||
                 "eafnosupport" in description || "enetdown" in description ||
-                "timed out" in description ||
                 (current is ConnectException && "unreachable" in description)) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    fun isNetworkUnreachable(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is SocketTimeoutException || isHardNetworkUnreachable(current)) return true
+            val description = (current.message ?: "").lowercase()
+            if ("timed out" in description) return true
             current = current.cause
         }
         return false

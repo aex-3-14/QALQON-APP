@@ -1,6 +1,7 @@
 package uz.qalqon.app.updates
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.TimeUnit
@@ -161,7 +162,12 @@ class ThreatUpdaterJitterTest {
             3 to TimeUnit.MINUTES.toMillis(5),
             4 to TimeUnit.MINUTES.toMillis(15),
             5 to TimeUnit.MINUTES.toMillis(30),
-            6 to TimeUnit.MINUTES.toMillis(30)
+            6 to TimeUnit.HOURS.toMillis(1),
+            7 to TimeUnit.HOURS.toMillis(3),
+            8 to TimeUnit.HOURS.toMillis(6),
+            9 to TimeUnit.HOURS.toMillis(12),
+            10 to TimeUnit.HOURS.toMillis(24),
+            11 to TimeUnit.HOURS.toMillis(24)
         )
         for ((deferCount, base) in expectedBases) {
             val minBound = maxOf(ThreatUpdater.MIN_OFFLINE_RETRY_MS, (base * 0.75).toLong())
@@ -169,7 +175,7 @@ class ThreatUpdaterJitterTest {
             repeat(64) {
                 val delay = ThreatUpdater.offlineRetryDelayMillis(deferCount)
                 assertTrue("Expected delay >= 15s (no 100-200ms spam), got $delay", delay >= 15_000L)
-                assertTrue("Expected delay <= 1h, got $delay", delay <= TimeUnit.HOURS.toMillis(1))
+                assertTrue("Expected delay <= 24h, got $delay", delay <= ThreatUpdater.MAX_OFFLINE_RETRY_MS)
                 assertTrue("Expected $delay in $minBound..$maxBound for deferCount=$deferCount", delay in minBound..maxBound)
             }
         }
@@ -184,5 +190,87 @@ class ThreatUpdaterJitterTest {
         assertEquals(1L, ThreatUpdater.autoAttemptWaitMillis(start, start + ThreatUpdater.MIN_AUTO_ATTEMPT_GAP_MS - 1L))
         assertEquals(0L, ThreatUpdater.autoAttemptWaitMillis(start, start + ThreatUpdater.MIN_AUTO_ATTEMPT_GAP_MS))
         assertEquals(0L, ThreatUpdater.autoAttemptWaitMillis(start, start - 1L))
+    }
+
+    @Test
+    fun manualChecksBypassGenericCooldownButHonorRetryAfter() {
+        val now = 10_000_000L
+        val genericUntil = now + TimeUnit.HOURS.toMillis(1)
+        val retryAfterUntil = now + TimeUnit.MINUTES.toMillis(10)
+
+        assertTrue(ThreatUpdater.isBlockedForCheck(genericUntil, 0L, manual = false, now = now))
+        assertFalse(ThreatUpdater.isBlockedForCheck(genericUntil, 0L, manual = false, now = genericUntil))
+
+        assertFalse(ThreatUpdater.isBlockedForCheck(genericUntil, 0L, manual = true, now = now))
+        assertFalse(ThreatUpdater.isBlockedForCheck(genericUntil, now, manual = true, now = now))
+        assertTrue(ThreatUpdater.isBlockedForCheck(genericUntil, retryAfterUntil, manual = true, now = now))
+        assertFalse(ThreatUpdater.isBlockedForCheck(genericUntil, retryAfterUntil, manual = true, now = retryAfterUntil))
+    }
+
+    @Test
+    fun activeInternetEvaluationDoesNotFallbackForNonVpnUnvalidatedNetwork() {
+        assertFalse(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = false,
+                activeIsVpn = false,
+                activeValidated = false,
+                hasPhysicalNetwork = true,
+                physicalValidated = true
+            )
+        )
+        assertFalse(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = false,
+                activeValidated = false,
+                hasPhysicalNetwork = true,
+                physicalValidated = true
+            )
+        )
+        assertTrue(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = false,
+                activeValidated = true,
+                hasPhysicalNetwork = false,
+                physicalValidated = false
+            )
+        )
+        assertFalse(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = true,
+                activeValidated = true,
+                hasPhysicalNetwork = true,
+                physicalValidated = false
+            )
+        )
+        assertTrue(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = true,
+                activeValidated = false,
+                hasPhysicalNetwork = true,
+                physicalValidated = true
+            )
+        )
+        assertTrue(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = true,
+                activeValidated = true,
+                hasPhysicalNetwork = false,
+                physicalValidated = false
+            )
+        )
+        assertFalse(
+            ThreatUpdater.evaluateActiveInternet(
+                hasActiveNetwork = true,
+                activeIsVpn = true,
+                activeValidated = false,
+                hasPhysicalNetwork = false,
+                physicalValidated = false
+            )
+        )
     }
 }

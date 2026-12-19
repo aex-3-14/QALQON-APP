@@ -199,9 +199,13 @@ object ProtectionStatus {
      * present on the device right now. Fixes stale RED/ORANGE shields after uninstalls performed
      * either inside QALQON or from Android Settings/launcher, and heals orphaned pending_installs.
      */
-    @Synchronized fun reconcileWithDevice(c: Context, broadcastIfChanged: Boolean = true): Boolean {
+    @Synchronized fun reconcileWithDevice(
+        c: Context,
+        broadcastIfChanged: Boolean = true,
+        preloadedInstalled: Set<String>? = null
+    ): Boolean {
         val appCtx = c.applicationContext
-        val installed = installedPackageSet(appCtx)
+        val installed = preloadedInstalled ?: installedPackageSet(appCtx)
         if (installed != null) {
             val stalePkgs = AppVerdictStore.load(appCtx).map { it.pkg }.filter { it !in installed }
             if (stalePkgs.isNotEmpty()) {
@@ -252,14 +256,7 @@ object ProtectionStatus {
 
     /** Called after Android confirms an app removal or a saved APK file is deleted. */
     @Synchronized fun recomputeAfterRemoval(c: Context) {
-        val changed = reconcileWithDevice(c, broadcastIfChanged = false)
-        if (!changed) {
-            // Still ensure severity cannot stay above remaining findings even if PM lookup returned null.
-            val p = prefs(c)
-            val current = p.getInt("severity", 0)
-            val updated = ShieldPolicy.afterRemoval(current, remainingFindingRisks(c))
-            if (updated != current) p.edit().putInt("severity", updated).commit()
-        }
+        reconcileWithDevice(c, broadcastIfChanged = false)
         broadcast(c)
     }
 

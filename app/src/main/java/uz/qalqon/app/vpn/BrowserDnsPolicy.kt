@@ -114,16 +114,21 @@ internal object BrowserDnsPolicy {
     fun decide(
         c: Context,
         req: PacketCodec.Request,
-        callingMessengerPackages: Set<String> = emptySet()
+        callingMessengerPackages: Set<String> = emptySet(),
+        precomputedDomain: String? = null,
+        hasPrecomputedDomain: Boolean = false,
+        precomputedHasAllowlist: Boolean? = null,
+        precomputedAllowlistEnabled: Boolean? = null,
+        precomputedAiEnabled: Boolean? = null,
+        precomputedProfileKey: String? = null
     ): Decision {
-        val allowlistEnabled = Prefs.browserAllowlist(c) && AllowlistUpdater.count(c) > 0
-        val aiEnabled = Prefs.aiPhishingProtection(c)
-        val domain = PacketCodec.domain(req.request) ?: return if (!allowlistEnabled && !aiEnabled) {
-            Decision.INACTIVE
-        } else {
-            Decision.INVALID
+        val hasAllowlist = precomputedHasAllowlist ?: (AllowlistUpdater.count(c) > 0)
+        val allowlistEnabled = precomputedAllowlistEnabled ?: (Prefs.browserAllowlist(c) && hasAllowlist)
+        val aiEnabled = precomputedAiEnabled ?: Prefs.aiPhishingProtection(c)
+        val domain = if (hasPrecomputedDomain) precomputedDomain else PacketCodec.domain(req.request)
+        if (domain == null) {
+            return if (!allowlistEnabled && !aiEnabled) Decision.INACTIVE else Decision.INVALID
         }
-        val hasAllowlist = AllowlistUpdater.count(c) > 0
         val decision = decideDomain(
             domain = domain,
             callingMessengerPackages = callingMessengerPackages,
@@ -139,12 +144,13 @@ internal object BrowserDnsPolicy {
                 if (AiPhishingStore.isUnavailable()) false
                 else {
                     val classifier = AiPhishingStore.getIfLoaded() ?: return@decideDomain null
-                    val profile = SensitivityProfile.fromKey(Prefs.aiSensitivityProfile(c))
+                    val profile = SensitivityProfile.fromKey(precomputedProfileKey ?: Prefs.aiSensitivityProfile(c))
                     val wasHot = classifier.isWeightsLoaded
                     val blocked = classifier.quickCheckDns(
                         d,
                         profile,
-                        minThreshold = PhishingDomainClassifier.VPN_EXTREME_THRESHOLD
+                        minThreshold = PhishingDomainClassifier.VPN_EXTREME_THRESHOLD,
+                        inferOnMiss = false
                     ) ?: return@decideDomain null
                     if (wasHot) AiPhishingStore.touchActivity(c)
                     blocked
@@ -164,16 +170,22 @@ internal object BrowserDnsPolicy {
     fun decideBlocking(
         c: Context,
         req: PacketCodec.Request,
-        callingMessengerPackages: Set<String> = emptySet()
+        callingMessengerPackages: Set<String> = emptySet(),
+        precomputedDomain: String? = null,
+        hasPrecomputedDomain: Boolean = false,
+        precomputedHasAllowlist: Boolean? = null,
+        precomputedAllowlistEnabled: Boolean? = null,
+        precomputedAiEnabled: Boolean? = null,
+        precomputedProfileKey: String? = null
     ): Decision {
-        val allowlistEnabled = Prefs.browserAllowlist(c) && AllowlistUpdater.count(c) > 0
+        val hasAllowlist = precomputedHasAllowlist ?: (AllowlistUpdater.count(c) > 0)
+        val allowlistEnabled = precomputedAllowlistEnabled ?: (Prefs.browserAllowlist(c) && hasAllowlist)
+        // Always check live AI preference on worker thread so disabling AI takes effect immediately.
         val aiEnabled = Prefs.aiPhishingProtection(c)
-        val domain = PacketCodec.domain(req.request) ?: return if (!allowlistEnabled && !aiEnabled) {
-            Decision.INACTIVE
-        } else {
-            Decision.INVALID
+        val domain = if (hasPrecomputedDomain) precomputedDomain else PacketCodec.domain(req.request)
+        if (domain == null) {
+            return if (!allowlistEnabled && !aiEnabled) Decision.INACTIVE else Decision.INVALID
         }
-        val hasAllowlist = AllowlistUpdater.count(c) > 0
         return decideDomain(
             domain = domain,
             callingMessengerPackages = callingMessengerPackages,
@@ -187,7 +199,7 @@ internal object BrowserDnsPolicy {
             isTemporarilyBypassed = { DomainSessionPolicy.isTemporarilyBypassed(it) },
             quickAiCheck = { d ->
                 val classifier = AiPhishingStore.ensureLoaded(c)
-                val profile = SensitivityProfile.fromKey(Prefs.aiSensitivityProfile(c))
+                val profile = SensitivityProfile.fromKey(precomputedProfileKey ?: Prefs.aiSensitivityProfile(c))
                 classifier != null && classifier.shouldBlockDns(
                     d,
                     profile,

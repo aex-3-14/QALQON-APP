@@ -6,9 +6,9 @@ enum class SensitivityProfile(
     val jsonKey: String,
     val fallbackThreshold: Double
 ) {
-    STRICT("strict", "strict_0.1pct_fpr", 0.8814547657966614),
-    BALANCED("balanced", "balanced_0.25pct_fpr", 0.673464834690094),
-    DEFAULT("default", "high_recall_1pct_fpr", 0.44662240147590637);
+    STRICT("strict", "minimal", 0.8774009943008423),
+    BALANCED("balanced", "balance", 0.82),
+    DEFAULT("default", "strict", 0.7729397416114807);
 
     companion object {
         fun fromKey(key: String?): SensitivityProfile = when (key?.trim()?.lowercase()) {
@@ -28,7 +28,8 @@ enum class RiskVerdict {
 data class ThresholdConfig(
     val tLow: Double,
     val tHigh: Double,
-    val profileThresholds: Map<SensitivityProfile, Double>
+    val profileThresholds: Map<SensitivityProfile, Double>,
+    val paasAllowFloors: Map<String, Map<String, Double>> = emptyMap()
 ) {
     fun thresholdFor(profile: SensitivityProfile): Double =
         profileThresholds[profile] ?: profile.fallbackThreshold

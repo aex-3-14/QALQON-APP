@@ -297,6 +297,7 @@ object UiKit {
         val dbTop = RectF(4f, 3f, 20f, 9f)
         val dbMid = RectF(4f, 10f, 20f, 16f)
         val dbBot = RectF(4f, 16f, 20f, 22f)
+        val circleCheck = Path().apply { moveTo(8.5f, 12.2f); lineTo(11f, 14.7f); lineTo(16f, 9.5f) }
     }
 
     class Icon(c: Context, private val kind: String, private val stroke: Int = Color.WHITE) : View(c) {
@@ -315,6 +316,11 @@ object UiKit {
                 "shieldcheck" -> {
                     canvas.drawPath(IconGeometry.shield, paint)
                     canvas.drawPath(IconGeometry.shieldTick, paint)
+                }
+                "shieldalert" -> {
+                    canvas.drawPath(IconGeometry.shield, paint)
+                    canvas.drawLine(12f, 8f, 12f, 13.5f, paint)
+                    canvas.drawPoint(12f, 16.8f, paint)
                 }
                 "shieldlock", "shieldkey" -> {
                     canvas.drawPath(IconGeometry.shield, paint)
@@ -361,6 +367,10 @@ object UiKit {
                     canvas.drawLine(7f, 21f, 17f, 21f, paint)
                 }
                 "check" -> canvas.drawPath(IconGeometry.check, paint)
+                "checkcircle" -> {
+                    canvas.drawCircle(12f, 12f, 9f, paint)
+                    canvas.drawPath(IconGeometry.circleCheck, paint)
+                }
                 "globe" -> {
                     canvas.drawCircle(12f, 12f, 9f, paint); canvas.drawLine(3f, 12f, 21f, 12f, paint)
                     canvas.drawOval(IconGeometry.globeOval, paint)

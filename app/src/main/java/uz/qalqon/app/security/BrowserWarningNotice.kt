@@ -35,6 +35,8 @@ class BrowserWarningNotice(
     private var currentReason: BrowserUrlPolicy.BlockReason? = null
     private var domainView: TextView? = null
     private var reasonView: TextView? = null
+    private var leaveButton: TextView? = null
+    private var leaving: Boolean = false
 
     private fun dp(n: Int) = (n * service.resources.displayMetrics.density + .5f).toInt()
 
@@ -83,6 +85,8 @@ class BrowserWarningNotice(
 
     internal fun show(packageName: String, domain: String, reason: BrowserUrlPolicy.BlockReason): Boolean {
         if (shown != null) {
+            leaving = false
+            leaveButton?.isEnabled = true
             if (currentPackage == packageName && currentDomain == domain && currentReason == reason) return true
             currentPackage = packageName
             currentDomain = domain
@@ -165,7 +169,12 @@ class BrowserWarningNotice(
                 isClickable = true
                 isFocusable = true
                 contentDescription = text
-                setOnClickListener { onLeaveSite(currentPackage ?: packageName, currentDomain ?: domain) }
+                setOnClickListener {
+                    if (leaving) return@setOnClickListener
+                    leaving = true
+                    isEnabled = false
+                    onLeaveSite(currentPackage ?: packageName, currentDomain ?: domain)
+                }
             }
             panel.addView(leaveBtn, LinearLayout.LayoutParams(-1, dp(56)))
 
@@ -203,6 +212,8 @@ class BrowserWarningNotice(
             currentReason = reason
             domainView = domainTextView
             reasonView = reasonTextView
+            leaveButton = leaveBtn
+            leaving = false
             true
         } catch (e: Exception) {
             DebugLog.error(service, "BrowserGuard", "Unable to display browser warning overlay", e)
@@ -217,6 +228,8 @@ class BrowserWarningNotice(
         currentReason = null
         domainView = null
         reasonView = null
+        leaveButton = null
+        leaving = false
         val view = shown ?: return
         shown = null
         runCatching { wm.removeViewImmediate(view) }

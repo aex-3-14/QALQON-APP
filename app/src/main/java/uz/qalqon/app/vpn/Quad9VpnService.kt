@@ -14,6 +14,7 @@ import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
@@ -21,6 +22,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.system.OsConstants
 import uz.qalqon.app.R
@@ -57,6 +59,7 @@ class Quad9VpnService : VpnService() {
         const val ACTION_START = "uz.qalqon.security.vpn.START"
         const val ACTION_RECONFIGURE = "uz.qalqon.security.vpn.RECONFIGURE"
         const val ACTION_STATE_CHANGED = "uz.qalqon.security.vpn.STATE_CHANGED"
+        const val EXTRA_REASON = "reason"
         private const val CHANNEL = "qalqon_dns_service"
         private const val NOTIFICATION = 731
         @Volatile var isRunning = false
@@ -65,9 +68,16 @@ class Quad9VpnService : VpnService() {
             private set
         @Volatile var isStarting = false
             private set
+        @Volatile var isWaitingForNetwork = false
+            private set
     }
     @Volatile private var alive = false
     @Volatile private var starting = false
+    @Volatile private var waitingForNetwork = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val retryPolicy = VpnRetryPolicy()
+    private var retryRunnable: Runnable? = null
+    private var waitingNotified = false
     private var startup: Thread? = null
     private var startupClient: Quad9Tls? = null
     private var foreground = false
@@ -113,29 +123,35 @@ class Quad9VpnService : VpnService() {
     @Volatile private var tlsPool: Quad9TlsPool? = null
     private val sendLock = Any()
     private val lastErrorEvent = AtomicLong(0L)
-    private val consecutiveFailures = AtomicInteger(0)
-    private val dnsObserved = AtomicLong(0L)
-    private val dnsAllowlistDenied = AtomicLong(0L)
-    private val dnsSessionBlocked = AtomicLong(0L)
-    private val dnsBlockedAi = AtomicLong(0L)
-    private val dnsBlockedCname = AtomicLong(0L)
-    private val dnsQuad9Blocked = AtomicLong(0L)
-    private val dnsUpstreamError = AtomicLong(0L)
-    private val dnsUpstreamBackoff = AtomicLong(0L)
-    private val dnsBusy = AtomicLong(0L)
-    private val dnsPermitted = AtomicLong(0L)
-    private val dnsUnattributed = AtomicLong(0L)
-    private val dnsInvalid = AtomicLong(0L)
-    private val bypassAttempted = AtomicLong(0L)
+    private val upstreamGate = UpstreamBackoffGate()
+    private val systemDnsFallbackGate = SystemDnsFallbackGate()
+    private val quad9ErrorLogThrottle = Quad9Doh.FailureLogThrottle()
+    private val systemDnsRcodeLogThrottle = Quad9Doh.FailureLogThrottle()
+    private val systemDnsRetryLogThrottle = Quad9Doh.FailureLogThrottle()
+    private val systemDnsFallbackLogThrottle = Quad9Doh.FailureLogThrottle(cooldownNs = 30_000_000_000L)
+    private val statsLock = Any()
+    private var dnsObserved = 0L
+    private var dnsAllowlistDenied = 0L
+    private var dnsSessionBlocked = 0L
+    private var dnsBlockedAi = 0L
+    private var dnsBlockedCname = 0L
+    private var dnsQuad9Blocked = 0L
+    private var dnsUpstreamError = 0L
+    private var dnsUpstreamBackoff = 0L
+    private var dnsBusy = 0L
+    private var dnsPermitted = 0L
+    private var dnsUnattributed = 0L
+    private var dnsInvalid = 0L
+    private var bypassAttempted = 0L
     private val lastStatsAt = AtomicLong(0L)
     private val denialLogger = VpnDenialLogger()
     private val lastAiAlertAt = AtomicLong(0L)
     private val generation = AtomicLong(0L)
-    private val upstreamBackoffUntil = AtomicLong(0L)
-    @Volatile private var upstreamEpoch = 0L
     private val privateDnsHandled = AtomicBoolean(false)
     private var privateDnsObserver: ContentObserver? = null
     private var privateDnsNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val anyIpv4SocketAddr = InetSocketAddress(InetAddress.getByAddress(ByteArray(4)), 0)
+    private val anyIpv6SocketAddr = InetSocketAddress(InetAddress.getByAddress(ByteArray(16)), 0)
 
 
     private fun promoteForeground(reconfiguring: Boolean) {
@@ -167,11 +183,12 @@ class Quad9VpnService : VpnService() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (action == ACTION_RECONFIGURE && !alive && !starting) {
+        if (action == ACTION_RECONFIGURE && !alive && !starting && !waitingForNetwork) {
             return START_NOT_STICKY
         }
-        val reconfiguring = action == ACTION_RECONFIGURE && (alive || starting)
-        val startedAsForeground = action == ACTION_START || intent == null
+        val isAlwaysOnStart = action == SERVICE_INTERFACE
+        val reconfiguring = action == ACTION_RECONFIGURE && (alive || starting || waitingForNetwork)
+        val startedAsForeground = action == ACTION_START || isAlwaysOnStart || intent == null
         // Android 8+ requires startForeground() within 5s for every startForegroundService() call,
         // even if we immediately decide to stopSelf() or ignore a duplicate START.
         if (startedAsForeground) {
@@ -179,7 +196,9 @@ class Quad9VpnService : VpnService() {
                 promoteForeground(reconfiguring = false)
             } catch (e: Exception) {
                 DebugLog.error(this, "VPN", "Foreground VPN startup failed", e)
-                Prefs.setVpnAllowed(this, false)
+                if (e !is SecurityException && e !is IllegalStateException) {
+                    Prefs.setVpnAllowed(this, false)
+                }
                 History.append(this, "Quad9 DNS VPN", "ERROR", "VPN startup: ${e.javaClass.simpleName}: ${e.message}")
                 shutdownTunnel()
                 stopSelf()
@@ -187,8 +206,13 @@ class Quad9VpnService : VpnService() {
             }
         }
         if (reconfiguring) {
-            DebugLog.info(this, "VPN", "Changing DNS routing policy while preserving foreground state")
+            val reason = intent?.getStringExtra(EXTRA_REASON)?.take(80).orEmpty().ifBlank { "unspecified" }
+            DebugLog.info(this, "VPN", "Changing DNS routing policy (reason=$reason) while preserving foreground state")
             shutdownTunnel(keepForeground = true)
+        }
+        if (isAlwaysOnStart && Prefs.accepted(this) && !Prefs.isPaused(this) &&
+            prepare(this) == null && !Prefs.vpnAllowed(this)) {
+            Prefs.setVpnAllowed(this, true)
         }
         if (!Prefs.accepted(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) {
             shutdownTunnel()
@@ -196,33 +220,181 @@ class Quad9VpnService : VpnService() {
             return START_NOT_STICKY
         }
         if (alive || starting) return START_STICKY
+        if (waitingForNetwork) {
+            if (action == ACTION_START) {
+                cancelPendingRetry()
+                retryPolicy.reset()
+                waitingNotified = false
+                startPreflight(isRetry = false, alreadyForeground = startedAsForeground, reconfiguring = true)
+            }
+            return START_STICKY
+        }
         if (workers.isShutdown) workers = executor()
-        val doh = Quad9Doh(this)
-        sharedDoh = doh
-        consecutiveFailures.set(0)
-        upstreamBackoffUntil.set(0L)
-        dnsObserved.set(0); dnsPermitted.set(0); dnsBlockedAi.set(0); dnsBlockedCname.set(0)
-        dnsAllowlistDenied.set(0); dnsSessionBlocked.set(0); dnsQuad9Blocked.set(0)
-        dnsUpstreamError.set(0); dnsUpstreamBackoff.set(0); dnsBusy.set(0)
-        dnsUnattributed.set(0); dnsInvalid.set(0); bypassAttempted.set(0)
+        sharedDoh = Quad9Doh(this)
+        upstreamGate.reset()
+        systemDnsFallbackGate.reset()
+        quad9ErrorLogThrottle.reset()
+        systemDnsRcodeLogThrottle.reset()
+        systemDnsRetryLogThrottle.reset()
+        systemDnsFallbackLogThrottle.reset()
+        resetDnsStats()
         sharedDotIdleTtlNs.set(Quad9Tls.DEFAULT_IDLE_TTL_NS)
         sharedDotLastAdjustNs.set(0L)
         denialLogger.reset()
         lastStatsAt.set(System.currentTimeMillis())
-        val ticket = generation.incrementAndGet()
+        retryPolicy.reset()
+        waitingNotified = false
         privateDnsHandled.set(false)
-        DebugLog.info(this, "VPN", "Starting encrypted DNS preflight")
+        startPreflight(isRetry = false, alreadyForeground = startedAsForeground, reconfiguring = reconfiguring)
+        return START_STICKY
+    }
+
+    @Synchronized private fun cancelPendingRetry() {
+        retryRunnable?.let { mainHandler.removeCallbacks(it) }
+        retryRunnable = null
+    }
+
+    @Synchronized private fun schedulePreflightAttempt(delayMs: Long, isRetry: Boolean) {
+        cancelPendingRetry()
+        val runnable = Runnable {
+            synchronized(this@Quad9VpnService) {
+                retryRunnable = null
+                if (alive || starting || !waitingForNetwork) return@synchronized
+                if (!Prefs.accepted(this@Quad9VpnService) || !Prefs.vpnAllowed(this@Quad9VpnService) ||
+                    Prefs.isPaused(this@Quad9VpnService)) {
+                    shutdownTunnel()
+                    stopSelf()
+                    return@synchronized
+                }
+                startPreflight(isRetry = isRetry, alreadyForeground = foreground, reconfiguring = false)
+            }
+        }
+        retryRunnable = runnable
+        mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(0L))
+    }
+
+    @Synchronized private fun enterWaitingForNetwork(
+        hasPhysicalNetwork: Boolean,
+        hasLocalAllowlist: Boolean
+    ) {
+        starting = false
+        isStarting = false
+        alive = false
+        isRunning = false
+        waitingForNetwork = true
+        isWaitingForNetwork = true
+        registerPrivateDnsMonitors()
+        val cm = connectivityManager ?: getSystemService(ConnectivityManager::class.java)
+        val currentPhysical = cm?.let(UnderlyingNetwork::selectedNetwork)
+        val networkAppearedDuringPreflight = !hasPhysicalNetwork && currentPhysical != null
+        if (networkAppearedDuringPreflight) {
+            retryPolicy.onNetworkEvent(
+                networkId = currentPhysical?.networkHandle,
+                validated = cm?.let { UnderlyingNetwork.isValidated(it, currentPhysical) } ?: false,
+                hasUsableLinks = cm?.let { UnderlyingNetwork.hasUsableLinks(it, currentPhysical) } ?: false
+            )
+            DebugLog.info(this, "VPN", "Network appeared during offline preflight; retrying immediately")
+            schedulePreflightAttempt(delayMs = 250L, isRetry = false)
+            if (foreground) {
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+            }
+            sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+            Notifier.updateStatus(this)
+            return
+        }
+        val effectiveHasNetwork = hasPhysicalNetwork || currentPhysical != null
+        val delayMs = retryPolicy.nextDelayMs(effectiveHasNetwork)
+        if (delayMs != null) {
+            DebugLog.info(
+                this,
+                "VPN",
+                "Quad9 unreachable (localAllowlist=$hasLocalAllowlist); retrying in ${delayMs / 1000}s " +
+                    "(attempt ${retryPolicy.attemptsUsed()}/${retryPolicy.maxAttempts()})"
+            )
+            schedulePreflightAttempt(delayMs, isRetry = true)
+        } else if (!effectiveHasNetwork) {
+            DebugLog.info(
+                this,
+                "VPN",
+                "No active internet connection; waiting passively for network (localAllowlist=$hasLocalAllowlist)"
+            )
+        } else {
+            DebugLog.info(
+                this,
+                "VPN",
+                "Quad9 unreachable after ${retryPolicy.maxAttempts()} retries; waiting for network change"
+            )
+            if (!waitingNotified) {
+                waitingNotified = true
+                History.append(
+                    this,
+                    "Quad9 DNS VPN",
+                    "DNS_WAITING",
+                    "Quad9 temporarily unreachable; waiting for network change without infinite retries"
+                )
+                Notifier.show(
+                    this,
+                    LocalText.of(
+                        this,
+                        "QALQON • Internet kutilmoqda",
+                        "QALQON • Интернет кутилмоқда",
+                        "QALQON • Ожидание сети",
+                        "QALQON • Waiting for network"
+                    ),
+                    LocalText.of(
+                        this,
+                        "Quad9 ga ulanib bo‘lmadi. Tarmoq o‘zgarganda yoki internet qaytganda avtomatik ulanadi.",
+                        "Quad9 га уланиб бўлмади. Тармоқ ўзгарганда ёки интернет қайтганда автоматик уланади.",
+                        "Quad9 временно недоступен. Подключение восстановится автоматически при смене сети.",
+                        "Quad9 is unreachable on this network. Protection will reconnect automatically when the network changes."
+                    ),
+                    Notifier.THREAT_ID,
+                    destination = "dns"
+                )
+            }
+        }
+        if (foreground) {
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+        }
+        sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+        Notifier.updateStatus(this)
+    }
+
+    @Synchronized private fun startPreflight(
+        isRetry: Boolean,
+        alreadyForeground: Boolean,
+        reconfiguring: Boolean
+    ) {
+        if (!Prefs.accepted(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) {
+            shutdownTunnel()
+            stopSelf()
+            return
+        }
+        if (alive || starting) return
+        if (workers.isShutdown) workers = executor()
+        val doh = sharedDoh ?: Quad9Doh(this).also { sharedDoh = it }
+        cancelPendingRetry()
+        val ticket = generation.incrementAndGet()
+        DebugLog.info(this, "VPN", if (isRetry) "Retrying encrypted DNS preflight" else "Starting encrypted DNS preflight")
         try {
-            if (!startedAsForeground) {
+            if (!alreadyForeground) {
                 promoteForeground(reconfiguring = reconfiguring)
             }
             PrivateDnsStatus.strictHostname(this)?.let { host ->
                 handleStrictPrivateDns(host)
-                return START_NOT_STICKY
+                return
             }
             if (prepare(this) != null) error("Android VPN permission was revoked")
+            waitingForNetwork = false
+            isWaitingForNetwork = false
             starting = true
             isStarting = true
+            registerPrivateDnsMonitors()
+            if (foreground) {
+                getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
+            }
+            sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
+            Notifier.updateStatus(this)
             // Check reachability BEFORE establishing a TUN. The physical connection stays
             // usable throughout handshake failure, so QALQON cannot cut off browsing.
             val client = Quad9Tls(this, doh, sharedDotIdleTtlNs, sharedDotLastAdjustNs)
@@ -230,14 +402,28 @@ class Quad9VpnService : VpnService() {
             startup = Thread({
                 var handedOff = false
                 try {
-                    val hasIpv6 = UnderlyingNetwork.hasRoutableIpv6(this)
+                    val cm = connectivityManager ?: getSystemService(ConnectivityManager::class.java)
+                    val physical = cm?.let(UnderlyingNetwork::selectedNetwork)
+                    val hasPhysicalNetwork = physical != null
+                    if (!isRetry) {
+                        retryPolicy.onNetworkEvent(
+                            networkId = physical?.networkHandle,
+                            validated = cm?.let { UnderlyingNetwork.isValidated(it, physical) } ?: false,
+                            hasUsableLinks = cm?.let { UnderlyingNetwork.hasUsableLinks(it, physical) } ?: false
+                        )
+                    }
+                    val hasIpv6 = if (cm != null && physical != null) {
+                        UnderlyingNetwork.hasRoutableIpv6(cm, physical)
+                    } else {
+                        UnderlyingNetwork.hasRoutableIpv6(this)
+                    }
                     synchronized(this) {
                         if (ticket != generation.get() || !starting) return@Thread
                         Quad9Endpoints.setNetworkIpv6Available(hasIpv6)
                     }
                     // Only bootstrap missing allowlists over the network when auto-updates
-                    // are enabled and not in cooldown, respecting user preference and rate limits.
-                    if (Prefs.autoUpdates(this)) {
+                    // are enabled, connectivity exists, and feed is not in cooldown.
+                    if (hasPhysicalNetwork && Prefs.autoUpdates(this)) {
                         if (Prefs.browserAllowlist(this) && !AllowlistUpdater.hasValidSnapshot(this) &&
                             !ThreatUpdater.isDnsInCooldown(this)) {
                             val outcome = AllowlistUpdater.checkNow(this)
@@ -248,8 +434,10 @@ class Quad9VpnService : VpnService() {
                             DebugLog.info(this, "VPN", "Initial app-list check: ${appOutcome}")
                         }
                     }
-                    if (ticket != generation.get() || !starting || Prefs.isPaused(this))
+                    if (ticket != generation.get() || !starting ||
+                        !Prefs.accepted(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) {
                         return@Thread
+                    }
                     // Query PackageManager outside synchronized(this) so main-thread shutdown cannot stall.
                     @Suppress("DEPRECATION")
                     val installedApps = packageManager.getInstalledApplications(0)
@@ -277,21 +465,22 @@ class Quad9VpnService : VpnService() {
                         catalog.category(it) == AppCategory.BROWSER ||
                             quad9ForAllMessengers || packageKey(it) in includedMessengers
                     }
-                    val reachable = if (selected.isNotEmpty() && needsQuad9) {
+                    val reachable = if (selected.isNotEmpty() && needsQuad9 && hasPhysicalNetwork) {
                         client.request(probe) != null
                     } else {
                         false
                     }
+                    val hasLocalAllowlist = AllowlistUpdater.count(this) > 0
+                    val strictAllowlistMode = Prefs.browserAllowlist(this) && hasLocalAllowlist
                     synchronized(this) {
                         if (ticket != generation.get() || !starting) return@Thread
-                        if (selected.isNotEmpty() && needsQuad9 && !reachable &&
-                            !(Prefs.browserAllowlist(this) && AllowlistUpdater.count(this) > 0)
-                        ) {
-                            error("Quad9 unreachable and no local allowlist available")
+                        if (selected.isNotEmpty() && needsQuad9 && !reachable && !strictAllowlistMode) {
+                            enterWaitingForNetwork(hasPhysicalNetwork, hasLocalAllowlist)
+                            return@Thread
                         }
                         if (selected.isNotEmpty() && needsQuad9 && !reachable) {
                             DebugLog.info(this, "VPN", "Quad9 unavailable; local allowlist will remain enforced")
-                            upstreamBackoffUntil.set(System.currentTimeMillis() + 10_000L)
+                            upstreamGate.enterBackoff(SystemClock.elapsedRealtime(), 10_000L)
                             Notifier.show(this,
                                 LocalText.of(this, "QALQON • DNS vaqtincha mavjud emas", "QALQON • DNS вақтинча мавжуд эмас",
                                     "QALQON • DNS временно недоступен", "QALQON • DNS temporarily unavailable"),
@@ -309,11 +498,24 @@ class Quad9VpnService : VpnService() {
                     if (Prefs.aiPhishingProtection(this)) {
                         AiPhishingStore.ensureReady(this)
                     }
-                    if (ticket != generation.get() || !starting || Prefs.isPaused(this))
+                    if (ticket != generation.get() || !starting ||
+                        !Prefs.accepted(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) {
                         return@Thread
+                    }
                     synchronized(this) {
-                        if (ticket != generation.get() || !starting || !Prefs.vpnAllowed(this) ||
-                            Prefs.isPaused(this) || prepare(this) != null) return@synchronized
+                        if (ticket != generation.get() || !starting) return@synchronized
+                        if (prepare(this) != null) {
+                            DebugLog.info(this, "VPN", "VPN permission revoked during preflight; stopping service")
+                            Prefs.setVpnAllowed(this, false)
+                            shutdownTunnel()
+                            stopSelf()
+                            return@synchronized
+                        }
+                        if (!Prefs.accepted(this) || !Prefs.vpnAllowed(this) || Prefs.isPaused(this)) {
+                            shutdownTunnel()
+                            stopSelf()
+                            return@synchronized
+                        }
                         val strictHost = PrivateDnsStatus.strictHostname(this)
                         if (strictHost != null) {
                             handleStrictPrivateDns(strictHost)
@@ -323,6 +525,8 @@ class Quad9VpnService : VpnService() {
                             selected = selected,
                             browserUids = BrowserFlowPolicy.browserUids(uidToPackages, selected, catalog),
                             resolvedMessengerPackagesByUid = resolvedMessengerPackagesByUid,
+                            needsQuad9 = needsQuad9,
+                            preflightReachable = reachable,
                             preflightClient = if (reachable) client else null
                         )
                         if (adopted) {
@@ -334,7 +538,9 @@ class Quad9VpnService : VpnService() {
                     synchronized(this) {
                         if (ticket != generation.get()) return@Thread
                         DebugLog.error(this, "VPN", "Preflight or tunnel establishment failed", e)
-                        Prefs.setVpnAllowed(this, false)
+                        if (prepare(this) != null) {
+                            Prefs.setVpnAllowed(this, false)
+                        }
                         History.append(this, "Quad9 DNS VPN", "DNS_DISABLED",
                             "Preflight failed: ${e.javaClass.simpleName}: ${e.message.orEmpty().take(90)}")
                         Notifier.show(this, LocalText.of(this, "QALQON DNS ishlamadi", "QALQON DNS ишламади", "DNS QALQON недоступен", "QALQON DNS unavailable"),
@@ -354,17 +560,26 @@ class Quad9VpnService : VpnService() {
                         if (startup === Thread.currentThread()) {
                             startup = null
                         }
+                        // Ensure any early abort (paused, vpnAllowed cleared, permission revoked
+                        // before establish(), or unexpected error) releases monitors, executors,
+                        // sharedDoh, and foreground state instead of wedging the service.
+                        if (ticket == generation.get() && starting && !alive && !waitingForNetwork) {
+                            DebugLog.info(this, "VPN", "Cleaning up aborted preflight startup")
+                            shutdownTunnel()
+                            stopSelf()
+                        }
                     }
                 }
             }, "qalqon-dns-preflight").also { it.start() }
         } catch (e: Exception) {
             DebugLog.error(this, "VPN", "Foreground VPN startup failed", e)
-            Prefs.setVpnAllowed(this, false)
+            if (e !is SecurityException && e !is IllegalStateException) {
+                Prefs.setVpnAllowed(this, false)
+            }
             History.append(this, "Quad9 DNS VPN", "ERROR", "VPN startup: ${e.javaClass.simpleName}: ${e.message}")
             shutdownTunnel()
             stopSelf()
         }
-        return START_STICKY
     }
 
     private fun createInterface(selected: Set<String>, full: Boolean): ParcelFileDescriptor {
@@ -419,7 +634,9 @@ class Quad9VpnService : VpnService() {
                 selectRegularAfterFailure()
                 // Use the same guarded reconfiguration path as a change in Settings.
                 try {
-                    checkNotNull(startService(Intent(this, Quad9VpnService::class.java).setAction(ACTION_RECONFIGURE)))
+                    checkNotNull(startService(Intent(this, Quad9VpnService::class.java)
+                        .setAction(ACTION_RECONFIGURE)
+                        .putExtra(EXTRA_REASON, "relay_failed")))
                 } catch (_: Exception) {
                     Prefs.setVpnAllowed(this, false)
                     shutdownTunnel()
@@ -433,6 +650,8 @@ class Quad9VpnService : VpnService() {
         selected: Set<String>,
         browserUids: Set<Int>,
         resolvedMessengerPackagesByUid: Map<Int, Set<String>>,
+        needsQuad9: Boolean,
+        preflightReachable: Boolean,
         preflightClient: Quad9Tls? = null
     ): Boolean {
         val previousTun = tun
@@ -466,6 +685,11 @@ class Quad9VpnService : VpnService() {
         advancedActive = relay != null
         messengerPackagesByUid = resolvedMessengerPackagesByUid
         tun = established
+        cancelPendingRetry()
+        waitingForNetwork = false
+        isWaitingForNetwork = false
+        waitingNotified = false
+        retryPolicy.reset()
         starting = false
         isStarting = false
         alive = true
@@ -483,7 +707,27 @@ class Quad9VpnService : VpnService() {
         registerScreenOffReceiver()
         registerPrivateDnsMonitors()
         val mode = if (advancedActive) "Advanced" else "Regular"
-        DebugLog.info(this, "VPN", "$mode per-app VPN established")
+        val allowlistCount = AllowlistUpdater.count(this)
+        val allowlistStrict = Prefs.browserAllowlist(this) && allowlistCount > 0
+        val aiEnabled = Prefs.aiPhishingProtection(this)
+        val aiProfile = Prefs.aiSensitivityProfile(this)
+        val aiState = if (aiEnabled) "on(profile=$aiProfile,status=${AiPhishingStore.status()})" else "off"
+        val quad9AllMessengers = Prefs.quad9ForMessengers(this)
+        val quad9Messengers = Prefs.vpnIncludedMessengers(this)
+        val messengerPolicy = when {
+            quad9AllMessengers -> "Quad9DoT"
+            quad9Messengers.isNotEmpty() -> "mixed(quad9=${quad9Messengers.size})"
+            else -> "SystemDNS"
+        }
+        val browserPolicy = if (needsQuad9) {
+            "Quad9DoT(preflight=${if (preflightReachable) "ok" else "fallback"})"
+        } else "none"
+        val messengerCount = resolvedMessengerPackagesByUid.values.flatten().toSet().size
+        DebugLog.info(
+            this,
+            "VPN",
+            "$mode per-app VPN established (apps=${selected.size}, browsers=${browserUids.size}, messengers=$messengerCount, browserDns=$browserPolicy, messengerDns=$messengerPolicy, allowlist=${if (allowlistStrict) "strict" else "off"}($allowlistCount), ai=$aiState)"
+        )
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification())
         sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
         Notifier.updateStatus(this)
@@ -494,40 +738,123 @@ class Quad9VpnService : VpnService() {
         return adopted
     }
 
+    private fun resetDnsStats() = synchronized(statsLock) {
+        dnsObserved = 0L
+        dnsPermitted = 0L
+        dnsBlockedAi = 0L
+        dnsBlockedCname = 0L
+        dnsAllowlistDenied = 0L
+        dnsSessionBlocked = 0L
+        dnsQuad9Blocked = 0L
+        dnsUpstreamError = 0L
+        dnsUpstreamBackoff = 0L
+        dnsBusy = 0L
+        dnsUnattributed = 0L
+        dnsInvalid = 0L
+        bypassAttempted = 0L
+    }
+
+    private fun incrementUnattributed() = synchronized(statsLock) { dnsUnattributed++ }
+    private fun incrementBypassAttempted() = synchronized(statsLock) { bypassAttempted++ }
+    private fun recordBusy() = synchronized(statsLock) { dnsBusy++; dnsObserved++ }
+    private fun recordInvalidQuestion() = synchronized(statsLock) { dnsInvalid++; dnsObserved++ }
+    private fun recordPermitted() = synchronized(statsLock) { dnsPermitted++; dnsObserved++ }
+    private fun recordQuad9Outcome(quad9Blocked: Boolean, ready: Boolean, code: Int) = synchronized(statsLock) {
+        when {
+            quad9Blocked -> dnsQuad9Blocked++
+            !ready -> dnsUpstreamBackoff++
+            code == 2 || code == 5 -> dnsUpstreamError++
+            else -> dnsPermitted++
+        }
+        dnsObserved++
+    }
+    private fun recordSystemDnsOutcome(code: Int) = synchronized(statsLock) {
+        when (code) {
+            2, 5 -> dnsUpstreamError++
+            else -> dnsPermitted++
+        }
+        dnsObserved++
+    }
+
     /** Fail-closed caller resolution: returns verified messenger package(s) for the socket UID,
      * or emptySet() when the caller is unknown, unattributed, or on pre-API 29 devices. */
     private fun resolveCallingMessengerPackages(packet: PacketCodec.Request): Set<String> {
         if (Build.VERSION.SDK_INT < 29) {
-            dnsUnattributed.incrementAndGet()
+            incrementUnattributed()
             return emptySet()
         }
         val uidMap = messengerPackagesByUid
         if (uidMap.isEmpty()) return emptySet()
         val cm = connectivityManager ?: run {
-            dnsUnattributed.incrementAndGet()
+            incrementUnattributed()
             return emptySet()
         }
-        val uid = runCatching {
+        val uid = resolvePacketOwnerUid(cm, packet)
+        if (uid == Process.INVALID_UID) {
+            incrementUnattributed()
+            return emptySet()
+        }
+        return TrustedMessengerDns.verifiedPackagesForUid(uid, uidMap)
+    }
+
+    private fun resolvePacketOwnerUid(cm: ConnectivityManager, packet: PacketCodec.Request): Int {
+        if (Build.VERSION.SDK_INT < 29) return Process.INVALID_UID
+        return runCatching {
             val local = InetSocketAddress(InetAddress.getByAddress(packet.source), packet.sourcePort)
             val remote = InetSocketAddress(InetAddress.getByAddress(packet.destination), 53)
             val direct = cm.getConnectionOwnerUid(OsConstants.IPPROTO_UDP, local, remote)
             if (direct != Process.INVALID_UID) {
                 direct
             } else {
-                val anyAddr = InetAddress.getByAddress(if (packet.ipv6) ByteArray(16) else ByteArray(4))
-                cm.getConnectionOwnerUid(OsConstants.IPPROTO_UDP, local, InetSocketAddress(anyAddr, 0))
+                cm.getConnectionOwnerUid(
+                    OsConstants.IPPROTO_UDP,
+                    local,
+                    if (packet.ipv6) anyIpv6SocketAddr else anyIpv4SocketAddr
+                )
             }
         }.getOrDefault(Process.INVALID_UID)
-        if (uid == Process.INVALID_UID) {
-            dnsUnattributed.incrementAndGet()
-            return emptySet()
+    }
+
+    private fun describeCallingApp(
+        packet: PacketCodec.Request,
+        callingMessengerPackages: Set<String>
+    ): String {
+        if (callingMessengerPackages.isNotEmpty()) {
+            return callingMessengerPackages.sorted().joinToString(",")
         }
-        return TrustedMessengerDns.verifiedPackagesForUid(uid, uidMap)
+        val cm = connectivityManager ?: return "unknown"
+        val uid = resolvePacketOwnerUid(cm, packet)
+        if (uid == Process.INVALID_UID) return "unknown"
+        val pkgs = runCatching { packageManager.getPackagesForUid(uid)?.toList().orEmpty() }.getOrDefault(emptyList())
+        return if (pkgs.isNotEmpty()) pkgs.joinToString(",") else "uid:$uid"
     }
 
     private fun recordAllowlistBlock(packet: PacketCodec.Request) {
-        val deniedCount = dnsAllowlistDenied.incrementAndGet()
+        val deniedCount = synchronized(statsLock) {
+            dnsObserved++
+            ++dnsAllowlistDenied
+        }
         denialLogger.logAllowlistBlock(this, packet, deniedCount)
+    }
+
+    private fun recordSessionBlock(
+        packet: PacketCodec.Request,
+        queryDomain: String?,
+        callingMessengerPackages: Set<String>
+    ) {
+        val sessionCount = synchronized(statsLock) {
+            dnsObserved++
+            ++dnsSessionBlocked
+        }
+        val matchedRule = DomainSessionPolicy.matchedSessionBlockedDomain(queryDomain)
+        denialLogger.logSessionBlock(
+            context = this,
+            packet = packet,
+            matchedRule = matchedRule,
+            appLabelProvider = { describeCallingApp(packet, callingMessengerPackages) },
+            reason = "Blocked DNS name by session blocklist (user left site)",
+            sessionCount = sessionCount
+        )
     }
 
     private fun recordAiBlock(
@@ -535,10 +862,9 @@ class Quad9VpnService : VpnService() {
         fromCname: Boolean = false,
         matchedCname: String? = null
     ) {
-        val categoryCount = if (fromCname) {
-            dnsBlockedCname.incrementAndGet()
-        } else {
-            dnsBlockedAi.incrementAndGet()
+        val categoryCount = synchronized(statsLock) {
+            dnsObserved++
+            if (fromCname) ++dnsBlockedCname else ++dnsBlockedAi
         }
         val now = System.currentTimeMillis()
         val reason = if (fromCname) "Blocked DNS response by CNAME policy for query"
@@ -561,119 +887,155 @@ class Quad9VpnService : VpnService() {
         pool: Quad9TlsPool
     ) {
         if (!alive || tun !== descriptor) return
-        val epoch = upstreamEpoch
-        val ready = System.currentTimeMillis() >= upstreamBackoffUntil.get()
-        val rawAnswer = if (!ready) null else runCatching {
-            val client = pool.acquire() ?: run {
-                if (alive && tun === descriptor) dnsBusy.incrementAndGet()
-                return
-            }
-            try {
-                client.request(packet.request)
-            } finally {
-                pool.release(client)
-            }
-        }.onFailure { DebugLog.error(this, "VPN", "Worker DNS request failed", it) }.getOrNull()
-        val failures = synchronized(this) {
-            if (!alive || tun !== descriptor) return
-            when {
-                epoch != upstreamEpoch -> 0
-                rawAnswer != null -> {
-                    consecutiveFailures.set(0)
-                    upstreamBackoffUntil.set(0L)
-                    0
-                }
-                ready -> consecutiveFailures.incrementAndGet().also { count ->
-                    if (count >= 3) {
-                        val delay = minOf(30_000L, 4_000L * count.coerceAtMost(8))
-                        upstreamBackoffUntil.set(System.currentTimeMillis() + delay)
-                    }
-                }
-                else -> 0
-            }
-        }
-        val fittedAnswer = when {
-            rawAnswer == null -> null
-            rawAnswer.size <= 1400 -> rawAnswer
-            else -> PacketCodec.stripAdditional(rawAnswer, 1400)
-        }
-        val oversized = rawAnswer != null && fittedAnswer == null
-        val quad9Blocked = fittedAnswer != null && PacketCodec.isQuad9BlockedResponse(fittedAnswer)
-        val dns = when {
-            quad9Blocked -> PacketCodec.nxdomain(packet.request)
-            fittedAnswer != null -> fittedAnswer
-            oversized -> PacketCodec.truncated(packet.request)
-            else -> PacketCodec.servfail(packet.request)
-        }
-        val code = PacketCodec.rcode(dns)
-        if (rawAnswer != null) {
-            if (fittedAnswer != null) {
-                if (quad9Blocked) {
-                    PacketCodec.domain(packet.request)?.let(DomainSessionPolicy::recordQuad9Block)
-                }
-                val effectiveMessengerPackages = if (
-                    callingMessengerPackages.isEmpty() &&
-                    messengerPackagesByUid.isNotEmpty() &&
-                    PacketCodec.cnameTargets(fittedAnswer).any { TrustedMessengerDns.allowed(it) }
-                ) {
-                    resolveCallingMessengerPackages(packet)
-                } else {
-                    callingMessengerPackages
-                }
-                val responseDecision = BrowserDnsPolicy.decideResponseDetailed(
-                    this, packet, fittedAnswer, effectiveMessengerPackages, allowBlockingAi = true
-                )
-                if (responseDecision.decision == BrowserDnsPolicy.Decision.BLOCKED_AI) {
-                    if (!alive || tun !== descriptor) return
-                    recordAiBlock(packet, fromCname = true, matchedCname = responseDecision.matchedCname)
-                    val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
-                    if (alive && tun === descriptor) synchronized(sendLock) {
-                        if (tun === descriptor) runCatching { output.write(denied) }
+        val permit = upstreamGate.tryBegin(SystemClock.elapsedRealtime())
+        var ready = permit != null
+        var requestResult = Quad9Tls.RequestResult(null)
+        var settled = false
+        try {
+            if (permit != null) {
+                val client = pool.acquire()
+                if (client == null) {
+                    upstreamGate.abort(permit)
+                    settled = true
+                    if (alive && tun === descriptor) {
+                        recordBusy()
+                        maybeLogStats()
                     }
                     return
                 }
-            }
-            if (fittedAnswer != null) dnsCache.put(packet.request, fittedAnswer)
-        } else if (failures >= 3 && epoch == upstreamEpoch) {
-            val now = System.currentTimeMillis()
-            val previous = lastErrorEvent.get()
-            if (now - previous > 120_000L && lastErrorEvent.compareAndSet(previous, now)) {
-                History.append(this, "Quad9 DNS VPN", "DNS_ERROR",
-                    "Quad9 temporarily unreachable; retrying automatically without plaintext fallback")
-                Notifier.show(this,
-                    LocalText.of(this, "QALQON • DNS ulanish muammosi", "QALQON • DNS уланиш муаммоси",
-                        "QALQON • Проблема подключения к DNS", "QALQON • DNS connection problem"),
-                    LocalText.of(this, "Quad9 vaqtincha mavjud emas. Tarmoq tiklanganda ulanish avtomatik davom etadi.",
-                        "Quad9 вақтинча мавжуд эмас. Тармоқ тикланганда уланиш автоматик давом этади.",
-                        "Quad9 временно недоступен. Подключение восстановится автоматически при возврате сети.",
-                        "Quad9 is temporarily unavailable. Protection will reconnect automatically when network access returns."),
-                    Notifier.THREAT_ID, destination = "dns")
-            }
-        }
-        if (code == 2 && epoch == upstreamEpoch) {
-            val now = System.currentTimeMillis()
-            val prevErr = lastErrorEvent.get()
-            if (now - prevErr > 120_000L && lastErrorEvent.compareAndSet(prevErr, now)) {
-                History.append(this, "Quad9 DNS VPN", "DNS_ERROR",
-                    "Encrypted DNS lookup failed; no plaintext fallback was used")
-            }
-        }
-        if (!alive || tun !== descriptor) return
-        when {
-            quad9Blocked -> dnsQuad9Blocked.incrementAndGet()
-            !ready -> dnsUpstreamBackoff.incrementAndGet()
-            code == 2 || code == 5 -> dnsUpstreamError.incrementAndGet()
-        }
-        dnsPermitted.incrementAndGet()
-        val reply = PacketCodec.reply(packet, dns)
-        if (alive && tun === descriptor) synchronized(sendLock) {
-            val activeRelay = advanced
-            if (tun === descriptor) {
-                if (activeRelay != null && callingMessengerPackages.isEmpty() && epoch == upstreamEpoch) {
-                    activeRelay.addresses.remember(packet.request, dns)
+                try {
+                    if (!upstreamGate.isStillPermitted(permit, SystemClock.elapsedRealtime())) {
+                        ready = false
+                        upstreamGate.abort(permit)
+                        settled = true
+                    } else {
+                        requestResult = runCatching { client.requestDetailed(packet.request) }
+                            .onFailure { DebugLog.error(this, "VPN", "Worker DNS request failed", it) }
+                            .getOrDefault(Quad9Tls.RequestResult(null))
+                    }
+                } finally {
+                    pool.release(client)
                 }
-                runCatching { output.write(reply) }
             }
+            val rawAnswer = requestResult.response
+            if (!alive || tun !== descriptor) return
+            val sameEpoch = permit != null && permit.epoch == upstreamGate.currentEpoch()
+            val failures = when {
+                permit == null || !ready -> 0
+                !sameEpoch -> {
+                    upstreamGate.abort(permit)
+                    settled = true
+                    0
+                }
+                rawAnswer != null -> {
+                    upstreamGate.recordSuccess(permit)
+                    settled = true
+                    0
+                }
+                else -> {
+                    upstreamGate.recordFailure(
+                        permit,
+                        SystemClock.elapsedRealtime(),
+                        immediateBackoff = requestResult.networkUnreachable
+                    ).also { settled = true }
+                }
+            }
+            val fittedAnswer = when {
+                rawAnswer == null -> null
+                rawAnswer.size <= 1400 -> rawAnswer
+                else -> PacketCodec.stripAdditional(rawAnswer, 1400)
+            }
+            val oversized = rawAnswer != null && fittedAnswer == null
+            val quad9Blocked = fittedAnswer != null && PacketCodec.isQuad9BlockedResponse(fittedAnswer)
+            val dns = when {
+                quad9Blocked -> PacketCodec.nxdomain(packet.request)
+                fittedAnswer != null -> fittedAnswer
+                oversized -> PacketCodec.truncated(packet.request)
+                else -> PacketCodec.servfail(packet.request)
+            }
+            val code = PacketCodec.rcode(dns)
+            if (rawAnswer == null && ready && (!sameEpoch || requestResult.canceled)) {
+                val suppressed = quad9ErrorLogThrottle.recordFailure(System.nanoTime())
+                if (suppressed != null) {
+                    val suffix = if (suppressed > 0) " ($suppressed earlier failures suppressed)" else ""
+                    DebugLog.info(this, "Quad9 DNS", "Upstream DNS request canceled by network change$suffix")
+                }
+            }
+            if (rawAnswer != null) {
+                if (!quad9Blocked && (code == 2 || code == 5)) {
+                    val suppressed = quad9ErrorLogThrottle.recordFailure(System.nanoTime())
+                    if (suppressed != null) {
+                        val suffix = if (suppressed > 0) " ($suppressed earlier failures suppressed)" else ""
+                        DebugLog.error(this, "Quad9 DNS", "Upstream returned DNS error (rcode=$code)$suffix")
+                    }
+                }
+                if (fittedAnswer != null) {
+                    if (quad9Blocked) {
+                        PacketCodec.domain(packet.request)?.let(DomainSessionPolicy::recordQuad9Block)
+                    }
+                    val effectiveMessengerPackages = if (
+                        callingMessengerPackages.isEmpty() &&
+                        messengerPackagesByUid.isNotEmpty() &&
+                        PacketCodec.cnameTargets(fittedAnswer).any { TrustedMessengerDns.allowed(it) }
+                    ) {
+                        resolveCallingMessengerPackages(packet)
+                    } else {
+                        callingMessengerPackages
+                    }
+                    val responseDecision = BrowserDnsPolicy.decideResponseDetailed(
+                        this, packet, fittedAnswer, effectiveMessengerPackages, allowBlockingAi = true
+                    )
+                    if (responseDecision.decision == BrowserDnsPolicy.Decision.BLOCKED_AI) {
+                        if (!alive || tun !== descriptor) return
+                        recordAiBlock(packet, fromCname = true, matchedCname = responseDecision.matchedCname)
+                        maybeLogStats()
+                        val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
+                        if (alive && tun === descriptor) synchronized(sendLock) {
+                            if (tun === descriptor) runCatching { output.write(denied) }
+                        }
+                        return
+                    }
+                }
+                if (fittedAnswer != null) dnsCache.put(packet.request, fittedAnswer)
+            } else if (failures >= 3 && sameEpoch) {
+                val now = System.currentTimeMillis()
+                val previous = lastErrorEvent.get()
+                if (now - previous > 120_000L && lastErrorEvent.compareAndSet(previous, now)) {
+                    History.append(this, "Quad9 DNS VPN", "DNS_ERROR",
+                        "Quad9 temporarily unreachable; retrying automatically without plaintext fallback")
+                    Notifier.show(this,
+                        LocalText.of(this, "QALQON • DNS ulanish muammosi", "QALQON • DNS уланиш муаммоси",
+                            "QALQON • Проблема подключения к DNS", "QALQON • DNS connection problem"),
+                        LocalText.of(this, "Quad9 vaqtincha mavjud emas. Tarmoq tiklanganda ulanish avtomatik davom etadi.",
+                            "Quad9 вақтинча мавжуд эмас. Тармоқ тикланганда уланиш автоматик давом этади.",
+                            "Quad9 временно недоступен. Подключение восстановится автоматически при возврате сети.",
+                            "Quad9 is temporarily unavailable. Protection will reconnect automatically when network access returns."),
+                        Notifier.THREAT_ID, destination = "dns")
+                }
+            }
+            if (code == 2 && sameEpoch) {
+                val now = System.currentTimeMillis()
+                val prevErr = lastErrorEvent.get()
+                if (now - prevErr > 120_000L && lastErrorEvent.compareAndSet(prevErr, now)) {
+                    History.append(this, "Quad9 DNS VPN", "DNS_ERROR",
+                        "Encrypted DNS lookup failed; no plaintext fallback was used")
+                }
+            }
+            if (!alive || tun !== descriptor) return
+            recordQuad9Outcome(quad9Blocked, ready, code)
+            maybeLogStats()
+            val reply = PacketCodec.reply(packet, dns)
+            if (alive && tun === descriptor) synchronized(sendLock) {
+                val activeRelay = advanced
+                if (tun === descriptor) {
+                    if (activeRelay != null && callingMessengerPackages.isEmpty() && sameEpoch) {
+                        activeRelay.addresses.remember(packet.request, dns)
+                    }
+                    runCatching { output.write(reply) }
+                }
+            }
+        } finally {
+            if (permit != null && !settled) upstreamGate.abort(permit)
         }
     }
 
@@ -683,46 +1045,151 @@ class Quad9VpnService : VpnService() {
         packet: PacketCodec.Request,
         callingMessengerPackages: Set<String>,
         systemDnsCache: DnsResponseCache,
-        sysResolver: SystemDnsResolver
+        sysResolver: SystemDnsResolver,
+        dnsCache: DnsResponseCache,
+        pool: Quad9TlsPool
     ) {
         if (!alive || tun !== descriptor) return
-        val rawAnswer = runCatching { sysResolver.request(packet.request) }
-            .onFailure { DebugLog.error(this, "SystemDNS", "Worker system DNS request failed", it) }
-            .getOrNull()
-        val fittedAnswer = when {
-            rawAnswer == null -> null
-            rawAnswer.size <= 1400 -> rawAnswer
-            else -> PacketCodec.stripAdditional(rawAnswer, 1400)
+        val acquire = systemDnsFallbackGate.tryBegin(SystemClock.elapsedRealtime())
+        if (acquire.mode == SystemDnsFallbackGate.Mode.FALLBACK_DOT || acquire.permit == null) {
+            forwardToQuad9(descriptor, output, packet, callingMessengerPackages, dnsCache, pool)
+            return
         }
-        val oversized = rawAnswer != null && fittedAnswer == null
-        val dns = when {
-            fittedAnswer != null -> fittedAnswer
-            oversized -> PacketCodec.truncated(packet.request)
-            else -> PacketCodec.servfail(packet.request)
+        val permit = acquire.permit
+        var settled = false
+        val requestResult = try {
+            runCatching { sysResolver.requestDetailed(packet.request) }
+                .onFailure { DebugLog.error(this, "SystemDNS", "Worker system DNS request failed", it) }
+                .getOrDefault(SystemDnsResolver.RequestResult(null, timedOutOrFailed = true))
+        } catch (t: Throwable) {
+            systemDnsFallbackGate.abort(permit)
+            throw t
         }
-        if (rawAnswer != null && fittedAnswer != null) {
-            val responseDecision = BrowserDnsPolicy.decideResponseDetailed(
-                this, packet, fittedAnswer, callingMessengerPackages, allowBlockingAi = true
-            )
-            if (responseDecision.decision == BrowserDnsPolicy.Decision.BLOCKED_AI) {
-                if (!alive || tun !== descriptor) return
-                recordAiBlock(packet, fromCname = true, matchedCname = responseDecision.matchedCname)
-                val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
-                if (alive && tun === descriptor) synchronized(sendLock) {
-                    if (tun === descriptor) runCatching { output.write(denied) }
-                }
+        try {
+            val rawAnswer = requestResult.response
+            if (!alive || tun !== descriptor) {
+                systemDnsFallbackGate.abort(permit)
+                settled = true
                 return
             }
-            systemDnsCache.put(packet.request, fittedAnswer)
-        }
-        if (!alive || tun !== descriptor) return
-        when (PacketCodec.rcode(dns)) {
-            2, 5 -> dnsUpstreamError.incrementAndGet()
-        }
-        dnsPermitted.incrementAndGet()
-        val reply = PacketCodec.reply(packet, dns)
-        if (alive && tun === descriptor) synchronized(sendLock) {
-            if (tun === descriptor) runCatching { output.write(reply) }
+            if (rawAnswer == null) {
+                val sameEpoch = permit.epoch == systemDnsFallbackGate.currentEpoch()
+                if (!sameEpoch || requestResult.canceled) {
+                    systemDnsFallbackGate.abort(permit)
+                    settled = true
+                    return
+                }
+                if (requestResult.networkUnreachable) {
+                    systemDnsFallbackGate.abort(permit)
+                    settled = true
+                } else {
+                    val outcome = systemDnsFallbackGate.recordFailure(permit, SystemClock.elapsedRealtime())
+                    settled = true
+                    if (outcome.enteredFallback) {
+                        val suppressed = systemDnsFallbackLogThrottle.recordFailure(System.nanoTime())
+                        if (suppressed != null) {
+                            val suffix = if (suppressed > 0) " ($suppressed earlier switches suppressed)" else ""
+                            DebugLog.info(
+                                this,
+                                "SystemDNS",
+                                "Underlying DNS failed (${outcome.consecutiveFailures} consecutive); temporarily falling back to Quad9 DoT for ${outcome.durationMs / 1000L}s$suffix"
+                            )
+                        }
+                    } else {
+                        val suppressed = systemDnsRetryLogThrottle.recordFailure(System.nanoTime())
+                        if (suppressed != null) {
+                            val suffix = if (suppressed > 0) " ($suppressed earlier retries suppressed)" else ""
+                            DebugLog.info(
+                                this,
+                                "SystemDNS",
+                                "Underlying DNS failed (${outcome.consecutiveFailures} consecutive); retrying query over Quad9 DoT$suffix"
+                            )
+                        }
+                    }
+                    forwardToQuad9(descriptor, output, packet, callingMessengerPackages, dnsCache, pool)
+                    return
+                }
+            }
+            val fittedAnswer = when {
+                rawAnswer == null -> null
+                rawAnswer.size <= 1400 -> rawAnswer
+                else -> PacketCodec.stripAdditional(rawAnswer, 1400)
+            }
+            val oversized = rawAnswer != null && fittedAnswer == null
+            val dns = when {
+                fittedAnswer != null -> fittedAnswer
+                oversized -> PacketCodec.truncated(packet.request)
+                else -> PacketCodec.servfail(packet.request)
+            }
+            val code = PacketCodec.rcode(dns)
+            if (rawAnswer != null) {
+                val sameEpoch = permit.epoch == systemDnsFallbackGate.currentEpoch()
+                if (sameEpoch) {
+                    if (code == 2) {
+                        if (permit.isProbe) {
+                            val outcome = systemDnsFallbackGate.recordFailure(permit, SystemClock.elapsedRealtime())
+                            if (outcome.enteredFallback) {
+                                val suppressed = systemDnsFallbackLogThrottle.recordFailure(System.nanoTime())
+                                if (suppressed != null) {
+                                    val suffix = if (suppressed > 0) " ($suppressed earlier switches suppressed)" else ""
+                                    DebugLog.info(
+                                        this,
+                                        "SystemDNS",
+                                        "Underlying DNS probe returned SERVFAIL; extending Quad9 DoT fallback for ${outcome.durationMs / 1000L}s$suffix"
+                                    )
+                                }
+                            }
+                        } else {
+                            systemDnsFallbackGate.abort(permit)
+                        }
+                        settled = true
+                        val suppressed = systemDnsRcodeLogThrottle.recordFailure(System.nanoTime())
+                        if (suppressed != null) {
+                            val suffix = if (suppressed > 0) " ($suppressed earlier failures suppressed)" else ""
+                            DebugLog.error(this, "SystemDNS", "Upstream returned DNS error (rcode=2); retrying query over Quad9 DoT$suffix")
+                        }
+                        forwardToQuad9(descriptor, output, packet, callingMessengerPackages, dnsCache, pool)
+                        return
+                    } else if (systemDnsFallbackGate.recordSuccess(permit)) {
+                        DebugLog.info(this, "SystemDNS", "Underlying DNS recovered; resuming SystemDNS")
+                    }
+                } else {
+                    systemDnsFallbackGate.abort(permit)
+                }
+                settled = true
+            }
+            if (rawAnswer != null && fittedAnswer != null) {
+                val responseDecision = BrowserDnsPolicy.decideResponseDetailed(
+                    this, packet, fittedAnswer, callingMessengerPackages, allowBlockingAi = true
+                )
+                if (responseDecision.decision == BrowserDnsPolicy.Decision.BLOCKED_AI) {
+                    if (!alive || tun !== descriptor) return
+                    recordAiBlock(packet, fromCname = true, matchedCname = responseDecision.matchedCname)
+                    maybeLogStats()
+                    val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
+                    if (alive && tun === descriptor) synchronized(sendLock) {
+                        if (tun === descriptor) runCatching { output.write(denied) }
+                    }
+                    return
+                }
+                systemDnsCache.put(packet.request, fittedAnswer)
+            }
+            if (!alive || tun !== descriptor) return
+            if (rawAnswer != null && (code == 2 || code == 5)) {
+                val suppressed = systemDnsRcodeLogThrottle.recordFailure(System.nanoTime())
+                if (suppressed != null) {
+                    val suffix = if (suppressed > 0) " ($suppressed earlier failures suppressed)" else ""
+                    DebugLog.error(this, "SystemDNS", "Upstream returned DNS error (rcode=$code)$suffix")
+                }
+            }
+            recordSystemDnsOutcome(code)
+            maybeLogStats()
+            val reply = PacketCodec.reply(packet, dns)
+            if (alive && tun === descriptor) synchronized(sendLock) {
+                if (tun === descriptor) runCatching { output.write(reply) }
+            }
+        } finally {
+            if (!settled) systemDnsFallbackGate.abort(permit)
         }
     }
 
@@ -752,9 +1219,10 @@ class Quad9VpnService : VpnService() {
             recordAiBlock(packet, fromCname = true, matchedCname = responseDecision.matchedCname)
             PacketCodec.nxdomain(packet.request)
         } else {
-            dnsPermitted.incrementAndGet()
+            recordPermitted()
             cached
         }
+        maybeLogStats()
         synchronized(sendLock) {
             val activeRelay = advanced
             if (tun === descriptor) {
@@ -800,7 +1268,7 @@ class Quad9VpnService : VpnService() {
                 if (n < 0) break
                 if (n == 0) continue
                 if (ResolverBypassRoutes.isBlockedDestination(buf, n)) {
-                    bypassAttempted.incrementAndGet()
+                    incrementBypassAttempted()
                     val reject = TcpResetPacket.reset(buf, n) ?: TcpResetPacket.udpReject(buf, n)
                     if (reject != null && tun === descriptor) synchronized(sendLock) {
                         if (tun === descriptor) runCatching { output.write(reject) }
@@ -824,7 +1292,7 @@ class Quad9VpnService : VpnService() {
                 val packet = PacketCodec.parse(buf, n) ?: continue
                 val queryDomain = PacketCodec.domain(packet.request)
                 if (ResolverBypassRoutes.isBypassCanaryDomain(queryDomain)) {
-                    bypassAttempted.incrementAndGet()
+                    incrementBypassAttempted()
                     val canaryDenied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
                     if (alive && tun === descriptor) synchronized(sendLock) {
                         if (tun === descriptor) runCatching { output.write(canaryDenied) }
@@ -853,9 +1321,13 @@ class Quad9VpnService : VpnService() {
                 } else {
                     dnsCache
                 }
-                val allowlistRestricted = Prefs.browserAllowlist(this) && AllowlistUpdater.count(this) > 0
+                val hasAllowlist = AllowlistUpdater.count(this) > 0
+                val allowlistRestricted = Prefs.browserAllowlist(this) && hasAllowlist
                 val aiEnabled = Prefs.aiPhishingProtection(this)
                 val profileKey = Prefs.aiSensitivityProfile(this)
+                if (!aiEnabled && lastAiEnabled) {
+                    AiPhishingStore.offload(this, "user_disabled")
+                }
                 if ((allowlistRestricted && !lastAllowlistRestricted) ||
                     (aiEnabled && !lastAiEnabled) ||
                     profileKey != lastProfile
@@ -876,21 +1348,39 @@ class Quad9VpnService : VpnService() {
                 if (hotCacheCandidate != null) {
                     if (replyFromCache(descriptor, output, packet, callingMessengerPackages, hotCacheCandidate,
                             allowBlockingAi = false)) {
-                        dnsObserved.incrementAndGet()
-                        maybeLogStats()
                         continue
                     }
                 }
-                val decision = BrowserDnsPolicy.decide(this, packet, callingMessengerPackages)
-                dnsObserved.incrementAndGet()
+                val decision = BrowserDnsPolicy.decide(
+                    c = this,
+                    req = packet,
+                    callingMessengerPackages = callingMessengerPackages,
+                    precomputedDomain = queryDomain,
+                    hasPrecomputedDomain = true,
+                    precomputedHasAllowlist = hasAllowlist,
+                    precomputedAllowlistEnabled = allowlistRestricted,
+                    precomputedAiEnabled = aiEnabled,
+                    precomputedProfileKey = profileKey
+                )
                 when (decision) {
-                    BrowserDnsPolicy.Decision.BLOCKED -> recordAllowlistBlock(packet)
-                    BrowserDnsPolicy.Decision.BLOCKED_AI -> recordAiBlock(packet)
-                    BrowserDnsPolicy.Decision.BLOCKED_SESSION -> dnsSessionBlocked.incrementAndGet()
-                    BrowserDnsPolicy.Decision.INVALID -> dnsInvalid.incrementAndGet()
+                    BrowserDnsPolicy.Decision.BLOCKED -> {
+                        recordAllowlistBlock(packet)
+                        maybeLogStats()
+                    }
+                    BrowserDnsPolicy.Decision.BLOCKED_AI -> {
+                        recordAiBlock(packet)
+                        maybeLogStats()
+                    }
+                    BrowserDnsPolicy.Decision.BLOCKED_SESSION -> {
+                        recordSessionBlock(packet, queryDomain, callingMessengerPackages)
+                        maybeLogStats()
+                    }
+                    BrowserDnsPolicy.Decision.INVALID -> {
+                        recordInvalidQuestion()
+                        maybeLogStats()
+                    }
                     else -> Unit
                 }
-                maybeLogStats()
                 if (decision == BrowserDnsPolicy.Decision.BLOCKED ||
                     decision == BrowserDnsPolicy.Decision.BLOCKED_AI ||
                     decision == BrowserDnsPolicy.Decision.BLOCKED_SESSION) {
@@ -912,11 +1402,22 @@ class Quad9VpnService : VpnService() {
                 try { packetWorkers.execute {
                     if (!alive || tun !== descriptor) return@execute
                     if (decision == BrowserDnsPolicy.Decision.NEEDS_AI_LOAD || cacheCandidate != null) {
-                        val deferred = BrowserDnsPolicy.decideBlocking(this, packet, callingMessengerPackages)
+                        val deferred = BrowserDnsPolicy.decideBlocking(
+                            c = this,
+                            req = packet,
+                            callingMessengerPackages = callingMessengerPackages,
+                            precomputedDomain = queryDomain,
+                            hasPrecomputedDomain = true,
+                            precomputedHasAllowlist = hasAllowlist,
+                            precomputedAllowlistEnabled = allowlistRestricted,
+                            precomputedAiEnabled = aiEnabled,
+                            precomputedProfileKey = profileKey
+                        )
                         if (!alive || tun !== descriptor) return@execute
                         when (deferred) {
                             BrowserDnsPolicy.Decision.BLOCKED_AI -> {
                                 recordAiBlock(packet)
+                                maybeLogStats()
                                 val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
                                 if (alive && tun === descriptor) synchronized(sendLock) {
                                     if (tun === descriptor) runCatching { output.write(denied) }
@@ -925,6 +1426,7 @@ class Quad9VpnService : VpnService() {
                             }
                             BrowserDnsPolicy.Decision.BLOCKED -> {
                                 recordAllowlistBlock(packet)
+                                maybeLogStats()
                                 val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
                                 if (alive && tun === descriptor) synchronized(sendLock) {
                                     if (tun === descriptor) runCatching { output.write(denied) }
@@ -932,7 +1434,8 @@ class Quad9VpnService : VpnService() {
                                 return@execute
                             }
                             BrowserDnsPolicy.Decision.BLOCKED_SESSION -> {
-                                dnsSessionBlocked.incrementAndGet()
+                                recordSessionBlock(packet, queryDomain, callingMessengerPackages)
+                                maybeLogStats()
                                 val denied = PacketCodec.reply(packet, PacketCodec.nxdomain(packet.request))
                                 if (alive && tun === descriptor) synchronized(sendLock) {
                                     if (tun === descriptor) runCatching { output.write(denied) }
@@ -940,7 +1443,8 @@ class Quad9VpnService : VpnService() {
                                 return@execute
                             }
                             BrowserDnsPolicy.Decision.INVALID -> {
-                                dnsInvalid.incrementAndGet()
+                                recordInvalidQuestion()
+                                maybeLogStats()
                                 val invalidReply = PacketCodec.reply(packet, PacketCodec.servfail(packet.request))
                                 if (alive && tun === descriptor) synchronized(sendLock) {
                                     if (tun === descriptor) runCatching { output.write(invalidReply) }
@@ -957,14 +1461,17 @@ class Quad9VpnService : VpnService() {
                                 allowBlockingAi = true)) return@execute
                     }
                     if (upstreamMode == BrowserDnsPolicy.UpstreamMode.SYSTEM_DNS) {
-                        forwardToSystemDns(descriptor, output, packet, callingMessengerPackages, systemDnsCache, sysResolver)
+                        forwardToSystemDns(descriptor, output, packet, callingMessengerPackages, systemDnsCache, sysResolver, dnsCache, pool)
                     } else {
                         forwardToQuad9(descriptor, output, packet, callingMessengerPackages, dnsCache, pool)
                     }
                 } } catch (_: RejectedExecutionException) {
                     // Bounded queue overloaded: immediate SERVFAIL avoids indefinitely
                     // waiting with a swallowed packet. Security policy is not bypassed.
-                    if (alive && tun === descriptor) dnsBusy.incrementAndGet()
+                    if (alive && tun === descriptor) {
+                        recordBusy()
+                        maybeLogStats()
+                    }
                     val reply = PacketCodec.reply(packet, PacketCodec.servfail(packet.request))
                     if (alive && tun === descriptor) synchronized(sendLock) {
                         if (tun === descriptor) runCatching { output.write(reply) }
@@ -995,18 +1502,18 @@ class Quad9VpnService : VpnService() {
         }
     }
 
-    // "denied" counts local policy decisions. Upstream outcomes describe locally allowed queries.
-    private fun dnsStats(): String {
-        val ai = dnsBlockedAi.get()
-        val cname = dnsBlockedCname.get()
-        val allowlist = dnsAllowlistDenied.get()
-        val session = dnsSessionBlocked.get()
-        return "intercepted=${dnsObserved.get()} allowed=${dnsPermitted.get()} " +
+    // "allowed" counts resolved queries; "denied" counts local policy blocks; upstream outcomes are disjoint.
+    private fun dnsStats(): String = synchronized(statsLock) {
+        val ai = dnsBlockedAi
+        val cname = dnsBlockedCname
+        val allowlist = dnsAllowlistDenied
+        val session = dnsSessionBlocked
+        "intercepted=$dnsObserved allowed=$dnsPermitted " +
             "denied=${ai + cname + allowlist + session} aiBlocked=$ai cnameBlocked=$cname " +
-            "allowlistDenied=$allowlist sessionBlocked=$session quad9Blocked=${dnsQuad9Blocked.get()} " +
-            "upstreamError=${dnsUpstreamError.get()} upstreamBackoff=${dnsUpstreamBackoff.get()} busy=${dnsBusy.get()} " +
-            "unknownOwner=${dnsUnattributed.get()} invalidQuestion=${dnsInvalid.get()} " +
-            "dedicatedResolverBypass=${bypassAttempted.get()}"
+            "allowlistDenied=$allowlist sessionBlocked=$session quad9Blocked=$dnsQuad9Blocked " +
+            "upstreamError=$dnsUpstreamError upstreamBackoff=$dnsUpstreamBackoff busy=$dnsBusy " +
+            "unknownOwner=$dnsUnattributed invalidQuestion=$dnsInvalid " +
+            "dedicatedResolverBypass=$bypassAttempted"
     }
 
     private fun maybeLogStats() {
@@ -1038,6 +1545,20 @@ class Quad9VpnService : VpnService() {
                     "Браузер DNS фильтри · бошқа иловалар VPNSиз",
                     "DNS-фильтр браузеров · другие приложения вне VPN",
                     "Browser and messenger DNS filtering · other apps outside VPN")
+            } else if (isWaitingForNetwork) {
+                if (retryPolicy.isExhausted()) {
+                    LocalText.of(this,
+                        "Quad9 ga ulanib bo‘lmadi · tarmoq o‘zgarganda qayta uriniladi",
+                        "Quad9 га уланиб бўлмади · тармоқ ўзгарганда қайта уринилади",
+                        "Quad9 недоступен · повтор при смене сети",
+                        "Quad9 unreachable · will retry when network changes")
+                } else {
+                    LocalText.of(this,
+                        "Internet kutilmoqda · tarmoq qaytganda avtomatik ulanadi",
+                        "Интернет кутилмоқда · тармоқ қайтганда автоматик уланади",
+                        "Ожидание сети · Quad9 подключится автоматически",
+                        "Waiting for internet · Quad9 will connect automatically")
+                }
             } else LocalText.of(this, "DNS tekshirilmoqda", "DNS текширилмоқда",
                 "Проверка защищённого DNS", "Checking encrypted DNS reachability"))
             .setContentIntent(open)
@@ -1086,7 +1607,7 @@ class Quad9VpnService : VpnService() {
             override fun onChange(selfChange: Boolean) {
                 val host = PrivateDnsStatus.strictHostname(this@Quad9VpnService) ?: return
                 synchronized(this@Quad9VpnService) {
-                    if (privateDnsObserver === this && (alive || starting)) handleStrictPrivateDns(host)
+                    if (privateDnsObserver === this && (alive || starting || waitingForNetwork)) handleStrictPrivateDns(host)
                 }
             }
         }
@@ -1098,23 +1619,55 @@ class Quad9VpnService : VpnService() {
                 Settings.Global.getUriFor("private_dns_specifier"), false, observer)
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
-            private var physical = connectivityManager?.let(UnderlyingNetwork::selectedNetwork)
+            @Volatile private var physical = connectivityManager?.let(UnderlyingNetwork::selectedNetwork)
+            @Volatile private var physicalValidated = connectivityManager?.let { UnderlyingNetwork.isValidated(it, physical) } ?: false
 
-            private fun refreshUpstreams(changedLinks: Network? = null) {
+            private fun refreshUpstreams(changedLinks: Network? = null, linkProperties: LinkProperties? = null) {
                 synchronized(this@Quad9VpnService) {
-                    if (privateDnsNetworkCallback !== this || !alive) return
+                    if (privateDnsNetworkCallback !== this) return
                     val cm = connectivityManager ?: return
                     val selected = UnderlyingNetwork.selectedNetwork(cm)
+                    val selectedValidated = UnderlyingNetwork.isValidated(cm, selected)
+                    if (waitingForNetwork) {
+                        val usableLinks = UnderlyingNetwork.hasUsableLinks(cm, selected)
+                        physical = selected
+                        physicalValidated = selectedValidated
+                        if (retryPolicy.onNetworkEvent(selected?.networkHandle, selectedValidated, usableLinks)) {
+                            schedulePreflightAttempt(delayMs = 250L, isRetry = false)
+                        }
+                        return
+                    }
+                    if (!alive) return
                     if (selected == physical) {
+                        val becameValidated = selectedValidated && !physicalValidated
+                        physicalValidated = selectedValidated
+                        if (becameValidated) {
+                            upstreamGate.onNetworkChanged()
+                            systemDnsFallbackGate.onNetworkChanged()
+                            quad9ErrorLogThrottle.reset()
+                            systemDnsRcodeLogThrottle.reset()
+                            systemDnsRetryLogThrottle.reset()
+                            systemDnsFallbackLogThrottle.reset()
+                        }
                         if (changedLinks != null && changedLinks == selected) {
-                            Quad9Endpoints.setNetworkIpv6Available(UnderlyingNetwork.hasRoutableIpv6(cm, selected))
+                            systemDnsResolver?.invalidateRouteCache()
+                            val hasIpv6 = if (linkProperties != null) {
+                                UnderlyingNetwork.hasRoutableIpv6(linkProperties)
+                            } else {
+                                UnderlyingNetwork.hasRoutableIpv6(cm, selected)
+                            }
+                            Quad9Endpoints.setNetworkIpv6Available(hasIpv6)
                         }
                         return
                     }
                     physical = selected
-                    upstreamEpoch++
-                    consecutiveFailures.set(0)
-                    upstreamBackoffUntil.set(0L)
+                    physicalValidated = selectedValidated
+                    upstreamGate.onNetworkChanged()
+                    systemDnsFallbackGate.onNetworkChanged()
+                    quad9ErrorLogThrottle.reset()
+                    systemDnsRcodeLogThrottle.reset()
+                    systemDnsRetryLogThrottle.reset()
+                    systemDnsFallbackLogThrottle.reset()
                     sharedDotIdleTtlNs.set(Quad9Tls.DEFAULT_IDLE_TTL_NS)
                     sharedDotLastAdjustNs.set(0L)
                     tlsPool?.resetAll()
@@ -1125,18 +1678,35 @@ class Quad9VpnService : VpnService() {
                         dnsCacheRef?.clear()
                         relay.networkChanged()
                     }
-                    Quad9Endpoints.onNetworkChanged(UnderlyingNetwork.hasRoutableIpv6(cm, selected))
+                    if (selected != null) {
+                        Quad9Endpoints.onNetworkChanged(UnderlyingNetwork.hasRoutableIpv6(cm, selected))
+                    }
                 }
             }
 
             override fun onAvailable(network: Network) = refreshUpstreams()
             override fun onLost(network: Network) = refreshUpstreams()
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val netValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (!waitingForNetwork) {
+                    val cur = physical
+                    if (network == cur && netValidated == physicalValidated) return
+                    if (cur != null && network != cur && !netValidated) return
+                }
+                refreshUpstreams()
+            }
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                refreshUpstreams(network)
+                if (waitingForNetwork || network == physical) {
+                    refreshUpstreams(network, linkProperties)
+                }
                 if (Build.VERSION.SDK_INT >= 28) {
                     val host = PrivateDnsStatus.strictHostname(this@Quad9VpnService) ?: return
                     synchronized(this@Quad9VpnService) {
-                        if (privateDnsNetworkCallback === this && alive) handleStrictPrivateDns(host)
+                        if (privateDnsNetworkCallback === this && (alive || starting || waitingForNetwork)) {
+                            handleStrictPrivateDns(host)
+                        }
                     }
                 }
             }
@@ -1200,15 +1770,21 @@ class Quad9VpnService : VpnService() {
     }
 
     @Synchronized private fun shutdownTunnel(keepForeground: Boolean = false) {
-        if (workers.isShutdown && sharedDoh == null && !foreground) return
-        if (alive || starting) DebugLog.info(this, "VPN", "Tunnel shutdown requested")
-        if (alive) DebugLog.info(this, "DNSPolicy", "Final counters: ${dnsStats()}")
+        if (workers.isShutdown && sharedDoh == null && !foreground && !waitingForNetwork && retryRunnable == null) return
+        if (alive || starting || waitingForNetwork) DebugLog.info(this, "VPN", "Tunnel shutdown requested")
+        if (alive) DebugLog.info(this, "DNSPolicy", "Final counters: ${dnsStats()} advanced=$advancedActive")
+        cancelPendingRetry()
         runCatching { unregisterScreenOffReceiver() }
         runCatching { unregisterPrivateDnsMonitors() }
         generation.incrementAndGet() // Invalidates previous preflight and packet readers.
         alive = false
         starting = false
         isStarting = false
+        waitingForNetwork = false
+        isWaitingForNetwork = false
+        waitingNotified = false
+        retryPolicy.reset()
+        systemDnsFallbackGate.reset()
         isRunning = false
         advancedActive = false
         advanced?.close()
@@ -1252,6 +1828,10 @@ class Quad9VpnService : VpnService() {
     }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        uz.qalqon.app.ui.AppIcons.onTrimMemory(level)
+        if (uz.qalqon.app.updates.ThreatStore.onTrimMemory(level)) {
+            DebugLog.info(this, "ThreatDB", "Unloaded offline indexes (trim_memory_$level)")
+        }
         AiPhishingStore.onTrimMemory(this, level, vpnActive = alive)
     }
     @Synchronized override fun onDestroy() {

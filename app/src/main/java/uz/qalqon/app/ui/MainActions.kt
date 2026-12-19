@@ -18,6 +18,7 @@ import uz.qalqon.app.updates.AppAllowlistUpdater.Status
 import uz.qalqon.app.updates.ThreatUpdater
 import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.Quad9VpnService
+import java.lang.ref.WeakReference
 
 /** User-triggered protection actions: disclosures, VPN control, scans, and list updates. */
 
@@ -113,9 +114,11 @@ internal fun MainActivity.startVpn() {
 }
 
 internal fun MainActivity.reconfigureDnsVpn(): Boolean {
-    if (vpnLive() || (Quad9VpnService.isStarting && Prefs.vpnAllowed(this) && !Prefs.isPaused(this))) {
+    if (vpnLive() || ((Quad9VpnService.isStarting || Quad9VpnService.isWaitingForNetwork) &&
+            Prefs.vpnAllowed(this) && !Prefs.isPaused(this))) {
         return runCatching { startService(Intent(this, Quad9VpnService::class.java)
-            .setAction(Quad9VpnService.ACTION_RECONFIGURE)) != null }
+            .setAction(Quad9VpnService.ACTION_RECONFIGURE)
+            .putExtra(Quad9VpnService.EXTRA_REASON, "ui_settings")) != null }
             .onFailure { DebugLog.error(this, "UI", "Reconfiguring DNS VPN failed", it) }
             .getOrDefault(false)
     }
@@ -145,6 +148,7 @@ internal fun MainActivity.startStorageScan() {
                 "Для поиска APK в памяти телефона нужен доступ к файлам. Личные папки других приложений не проверяются.",
                 "File access is needed to find APKs in shared storage. Other apps' private folders cannot be scanned."))
             .setPositiveButton(l("Ruxsat berish", "Рухсат бериш", "Разрешить", "Allow")) { _, _ ->
+                pendingDownloadsAfterPermission = true
                 if (Build.VERSION.SDK_INT >= 30) fileAccessSettings()
                 else requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 711)
             }
@@ -165,15 +169,19 @@ internal fun MainActivity.startStorageScan() {
     scanInProgress = true
     page = "scan"
     render()
-    ManualScanWorker.startAsync(applicationContext, fileOnly = true) { started ->
+    val appCtx = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
+    ManualScanWorker.startAsync(appCtx, fileOnly = true) { started ->
         if (started.isFailure) {
-            DebugLog.error(applicationContext, "Scan", "Could not enqueue APK file scan", started.exceptionOrNull())
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    scanInProgress = false
-                    Toast.makeText(this, l("APK tekshiruvi boshlanmadi", "APK текшируви бошланмади",
+            DebugLog.error(appCtx, "Scan", "Could not enqueue APK file scan", started.exceptionOrNull())
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                if (!act.isFinishing && !act.isDestroyed) {
+                    act.scanInProgress = false
+                    Toast.makeText(act, act.l("APK tekshiruvi boshlanmadi", "APK текшируви бошланмади",
                         "Проверка APK не запустилась", "APK scan could not start"), Toast.LENGTH_LONG).show()
-                    render()
+                    act.render()
                 }
             }
         }
@@ -212,15 +220,19 @@ internal fun MainActivity.startDeviceScan(detailed: Boolean = false, systemOnly:
     render()
     // Enqueue off the main thread before requesting POST_NOTIFICATIONS. The system dialog
     // can pause/recreate the Activity on the first scan, but must not block work.
-    ManualScanWorker.startAsync(applicationContext, detailed = detailed, systemOnly = systemOnly) { started ->
+    val appCtx = applicationContext
+    val actRef = WeakReference(this)
+    val mainHandler = handler
+    ManualScanWorker.startAsync(appCtx, detailed = detailed, systemOnly = systemOnly) { started ->
         if (started.isFailure) {
-            DebugLog.error(applicationContext, "Scan", "Could not enqueue first manual scan", started.exceptionOrNull())
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    scanInProgress = false
-                    Toast.makeText(this, l("Tekshiruv boshlanmadi", "Текширув бошланмади",
+            DebugLog.error(appCtx, "Scan", "Could not enqueue first manual scan", started.exceptionOrNull())
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                if (!act.isFinishing && !act.isDestroyed) {
+                    act.scanInProgress = false
+                    Toast.makeText(act, act.l("Tekshiruv boshlanmadi", "Текширув бошланмади",
                         "Проверка не запустилась", "Scan could not start"), Toast.LENGTH_LONG).show()
-                    render()
+                    act.render()
                 }
             }
         }
@@ -242,84 +254,118 @@ internal fun MainActivity.updateThreats() {
     if (protectionUpdateRunning) return
     protectionUpdateRunning = true
     val ctx = applicationContext
-    Thread {
-        val wait = ThreatUpdater.reserveManualCheck(ctx)
-        if (wait > 0L) {
-            runOnUiThread {
-                protectionUpdateRunning = false
-                if (!isFinishing && !isDestroyed) {
-                    val totalMinutes = (wait + 59_999L) / 60_000L
-                    val msg = if (totalMinutes < 60L) {
-                        l("$totalMinutes daqiqadan keyin qayta urining.",
-                            "$totalMinutes дақиқадан кейин қайта урининг.",
-                            "Повторите через $totalMinutes мин.",
-                            "Try again in $totalMinutes min.")
-                    } else {
-                        val hours = totalMinutes / 60L
-                        val remMinutes = totalMinutes % 60L
-                        if (remMinutes == 0L) {
-                            l("$hours soatdan keyin qayta urining.",
-                                "$hours соатдан кейин қайта урининг.",
-                                "Повторите через $hours ч.",
-                                "Try again in $hours h.")
-                        } else {
-                            l("$hours soat $remMinutes daqiqadan keyin qayta urining.",
-                                "$hours соат $remMinutes дақиқадан кейин қайта урининг.",
-                                "Повторите через $hours ч $remMinutes мин.",
-                                "Try again in $hours h $remMinutes min.")
-                        }
+    val actRef = WeakReference(this)
+    val mainHandler = handler
+    Thread({
+        var resetPosted = false
+        try {
+            if (ThreatUpdater.allFeedsDeferredForManualCheck(ctx)) {
+                resetPosted = true
+                mainHandler.post {
+                    val act = actRef.get() ?: return@post
+                    act.protectionUpdateRunning = false
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        Toast.makeText(
+                            act,
+                            act.l("Ba’zi ro‘yxatlar uchun qayta urinish vaqti hali kelmagan.",
+                                "Баъзи рўйхатлар учун қайта уриниш вақти ҳали келмаган.",
+                                "Для части списков ещё действует интервал ожидания.",
+                                "Some lists are waiting for their retry interval."),
+                            Toast.LENGTH_LONG
+                        ).show()
                     }
-                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                }
+                return@Thread
+            }
+            val wait = ThreatUpdater.reserveManualCheck(ctx)
+            if (wait > 0L) {
+                resetPosted = true
+                mainHandler.post {
+                    val act = actRef.get() ?: return@post
+                    act.protectionUpdateRunning = false
+                    if (!act.isFinishing && !act.isDestroyed) {
+                        val totalMinutes = (wait + 59_999L) / 60_000L
+                        val msg = if (totalMinutes < 60L) {
+                            act.l("$totalMinutes daqiqadan keyin qayta urining.",
+                                "$totalMinutes дақиқадан кейин қайта урининг.",
+                                "Повторите через $totalMinutes мин.",
+                                "Try again in $totalMinutes min.")
+                        } else {
+                            val hours = totalMinutes / 60L
+                            val remMinutes = totalMinutes % 60L
+                            if (remMinutes == 0L) {
+                                act.l("$hours soatdan keyin qayta urining.",
+                                    "$hours соатдан кейин қайта урининг.",
+                                    "Повторите через $hours ч.",
+                                    "Try again in $hours h.")
+                            } else {
+                                act.l("$hours soat $remMinutes daqiqadan keyin qayta urining.",
+                                    "$hours соат $remMinutes дақиқадан кейин қайта урининг.",
+                                    "Повторите через $hours ч $remMinutes мин.",
+                                    "Try again in $hours h $remMinutes min.")
+                            }
+                        }
+                        Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return@Thread
+            }
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                if (!act.isFinishing && !act.isDestroyed) {
+                    Toast.makeText(act, act.l("Xavfsizlik ro‘yxatlari tekshirilmoqda…", "Хавфсизлик рўйхатлари текширилмоқда…",
+                        "Проверяются списки безопасности…", "Checking security lists…"), Toast.LENGTH_SHORT).show()
                 }
             }
-            return@Thread
-        }
-        runOnUiThread {
-            Toast.makeText(this, l("Xavfsizlik ro‘yxatlari tekshirilmoqda…", "Хавфсизлик рўйхатлари текширилмоқда…",
-                "Проверяются списки безопасности…", "Checking security lists…"), Toast.LENGTH_SHORT).show()
-        }
-        val allowlist = AllowlistUpdater.checkNow(ctx, manual = true)
-        val appAllowlist = ThreatUpdater.refreshAppList(ctx, manual = true)
-        runOnUiThread {
-            protectionUpdateRunning = false
-            if (!isFinishing && !isDestroyed) {
-                val appsChanged = Status.UPDATED in appAllowlist
-                val deferred = allowlist == ThreatUpdater.DEFERRED || Status.DEFERRED in appAllowlist
-                val allowFail = allowlist.startsWith("Allowlist check failed") ||
-                    Status.FAILED in appAllowlist
-                val websiteChanged = allowlist.startsWith("Updated ")
+            val allowlist = AllowlistUpdater.checkNow(ctx, manual = true)
+            val appAllowlist = ThreatUpdater.refreshAppList(ctx, manual = true)
+            resetPosted = true
+            mainHandler.post {
+                val act = actRef.get() ?: return@post
+                act.protectionUpdateRunning = false
+                if (!act.isFinishing && !act.isDestroyed) {
+                    val appsChanged = Status.UPDATED in appAllowlist
+                    val deferred = allowlist == ThreatUpdater.DEFERRED || Status.DEFERRED in appAllowlist
+                    val allowFail = allowlist.startsWith("Allowlist check failed") ||
+                        Status.FAILED in appAllowlist
+                    val websiteChanged = allowlist.startsWith("Updated ")
 
-                val notice = when {
-                    allowFail -> l(
-                        "Yangilashning bir qismi bajarilmadi. Oldingi ro‘yxatlar saqlandi.",
-                        "Янгилашнинг бир қисми бажарилмади. Олдинги рўйхатлар сақланди.",
-                        "Не удалось обновить списки. Прежние данные сохранены.",
-                        "Some lists could not be updated. Existing data was kept."
-                    )
-                    deferred -> l("Ba’zi ro‘yxatlar uchun qayta urinish vaqti hali kelmagan.",
-                        "Баъзи рўйхатлар учун қайта уриниш вақти ҳали келмаган.",
-                        "Для части списков ещё действует интервал ожидания.",
-                        "Some lists are waiting for their retry interval.")
-                    websiteChanged || appsChanged -> l(
-                        "Xavfsizlik ro‘yxatlari yangilandi.", "Хавфсизлик рўйхатлари янгиланди.",
-                        "Списки безопасности обновлены.", "Security lists updated."
-                    )
-                    else -> l(
-                        "Yangi yangilanish topilmadi.", "Янги янгиланиш топилмади.",
-                        "Новых обновлений нет.", "No updates found."
-                    )
-                }
+                    val notice = when {
+                        allowFail -> act.l(
+                            "Yangilashning bir qismi bajarilmadi. Oldingi ro‘yxatlar saqlandi.",
+                            "Янгилашнинг бир қисми бажарилмади. Олдинги рўйхатлар сақланди.",
+                            "Не удалось обновить списки. Прежние данные сохранены.",
+                            "Some lists could not be updated. Existing data was kept."
+                        )
+                        deferred -> act.l("Ba’zi ro‘yxatlar uchun qayta urinish vaqti hali kelmagan.",
+                            "Баъзи рўйхатлар учун қайта уриниш вақти ҳали келмаган.",
+                            "Для части списков ещё действует интервал ожидания.",
+                            "Some lists are waiting for their retry interval.")
+                        websiteChanged || appsChanged -> act.l(
+                            "Xavfsizlik ro‘yxatlari yangilandi.", "Хавфсизлик рўйхатлари янгиланди.",
+                            "Списки безопасности обновлены.", "Security lists updated."
+                        )
+                        else -> act.l(
+                            "Yangi yangilanish topilmadi.", "Янги янгиланиш топилмади.",
+                            "Новых обновлений нет.", "No updates found."
+                        )
+                    }
 
-                if (allowFail) {
-                    History.append(ctx, "Security lists", "UPDATE_FAILED",
-                        "One or more protection lists could not be refreshed. Previous data retained")
-                } else if (!deferred && !websiteChanged && !appsChanged) {
-                    History.append(ctx, "Security lists", "UPDATE_UNCHANGED",
-                        "No new protection list updates found")
+                    if (allowFail) {
+                        History.append(ctx, "Security lists", "UPDATE_FAILED",
+                            "One or more protection lists could not be refreshed. Previous data retained")
+                    } else if (!deferred && !websiteChanged && !appsChanged) {
+                        History.append(ctx, "Security lists", "UPDATE_UNCHANGED",
+                            "No new protection list updates found")
+                    }
+                    Toast.makeText(act, notice, Toast.LENGTH_LONG).show()
+                    if (act.page in setOf("advanced", "update_settings", "dns")) act.render()
                 }
-                Toast.makeText(this, notice, Toast.LENGTH_LONG).show()
-                if (page in setOf("advanced", "update_settings", "dns")) render()
+            }
+        } finally {
+            if (!resetPosted) {
+                mainHandler.post { actRef.get()?.protectionUpdateRunning = false }
             }
         }
-    }.start()
+    }, "QALQON-ThreatUpdate").apply { isDaemon = true }.start()
 }

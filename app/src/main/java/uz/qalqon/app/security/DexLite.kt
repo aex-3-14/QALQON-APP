@@ -113,21 +113,25 @@ internal object DexLite {
         return null
     }
 
-    internal fun mergeReports(reports: List<Report>): Report {
-        if (reports.isEmpty()) return Report(emptySet(), emptySet(), 0, 0, true, status = Status.COMPLETE)
-        val references = linkedSetOf<String>()
-        val invoked = linkedSetOf<String>()
-        val inheritedInvoked = linkedSetOf<String>()
-        val indirectInvoked = linkedSetOf<String>()
-        val mergedParents = LinkedHashMap<String, MutableList<String>>()
-        val unresolved = linkedSetOf<Pair<String, String>>()
-        var methodCount = 0
-        var inspectedCodeItems = 0
-        var allComplete = true
-        var anyFailed = false
-        var anyLimited = false
-        val notes = mutableListOf<String>()
-        for (r in reports) {
+    /**
+     * Incrementally merges per-DEX reports so multi-DEX APKs never keep multiple
+     * 75k-entry class-hierarchy maps alive simultaneously.
+     */
+    internal class ReportAccumulator {
+        private val references = linkedSetOf<String>()
+        private val invoked = linkedSetOf<String>()
+        private val inheritedInvoked = linkedSetOf<String>()
+        private val indirectInvoked = linkedSetOf<String>()
+        private val mergedParents = LinkedHashMap<String, List<String>>()
+        private val unresolved = linkedSetOf<Pair<String, String>>()
+        private var methodCount = 0
+        private var inspectedCodeItems = 0
+        private var allComplete = true
+        private var anyFailed = false
+        private var anyLimited = false
+        private var firstNote = ""
+
+        fun add(r: Report) {
             references.addAll(r.references)
             invoked.addAll(r.invoked)
             inheritedInvoked.addAll(r.inheritedInvoked)
@@ -137,40 +141,71 @@ internal object DexLite {
             if (!r.complete) allComplete = false
             if (r.status == Status.FAILED) anyFailed = true
             if (r.status == Status.LIMITED) anyLimited = true
-            if (r.note.isNotBlank()) notes += r.note
+            if (firstNote.isEmpty() && r.note.isNotBlank()) firstNote = r.note
             for ((k, parents) in r.classParents) {
-                if (mergedParents.size >= MAX_HIERARCHY_CLASSES && k !in mergedParents) continue
-                val list = mergedParents.getOrPut(k) { ArrayList(parents.size) }
-                for (p in parents) if (p !in list) list.add(p)
+                val existing = mergedParents[k]
+                if (existing == null) {
+                    if (mergedParents.size < MAX_HIERARCHY_CLASSES) {
+                        mergedParents[k] = parents
+                    }
+                } else if (parents.isNotEmpty()) {
+                    var mutable: MutableList<String>? = null
+                    for (p in parents) {
+                        val cur = mutable
+                        if (p !in existing && (cur == null || p !in cur)) {
+                            val list = cur ?: ArrayList<String>(existing.size + parents.size).also {
+                                it.addAll(existing)
+                                mutable = it
+                            }
+                            list.add(p)
+                        }
+                    }
+                    if (mutable != null) mergedParents[k] = mutable
+                }
             }
             for (u in r.unresolvedInvokedMethods) {
                 if (unresolved.size < MAX_UNRESOLVED_INVOKES * 4) unresolved.add(u)
             }
         }
-        for ((owner, name) in unresolved) {
-            resolveInheritedCategory(owner, name, mergedParents)?.let { cat ->
-                inheritedInvoked += cat
-                if (isIndirectCategory(cat)) indirectInvoked += cat
+
+        fun build(): Report {
+            if (methodCount == 0 && inspectedCodeItems == 0 && references.isEmpty() &&
+                invoked.isEmpty() && allComplete && !anyFailed && !anyLimited
+            ) {
+                return Report(emptySet(), emptySet(), 0, 0, true, status = Status.COMPLETE)
             }
+            for ((owner, name) in unresolved) {
+                resolveInheritedCategory(owner, name, mergedParents)?.let { cat ->
+                    inheritedInvoked += cat
+                    if (isIndirectCategory(cat)) indirectInvoked += cat
+                }
+            }
+            val status = when {
+                anyFailed && !anyLimited && inspectedCodeItems == 0 -> Status.FAILED
+                !allComplete || anyFailed || anyLimited -> Status.LIMITED
+                else -> Status.COMPLETE
+            }
+            return Report(
+                references = references,
+                invoked = invoked,
+                methodCount = methodCount,
+                inspectedCodeItems = inspectedCodeItems,
+                complete = allComplete && !anyFailed && !anyLimited,
+                note = firstNote,
+                status = status,
+                inheritedInvoked = inheritedInvoked,
+                indirectInvoked = indirectInvoked,
+                classParents = mergedParents,
+                unresolvedInvokedMethods = unresolved
+            )
         }
-        val status = when {
-            anyFailed && !anyLimited && inspectedCodeItems == 0 -> Status.FAILED
-            !allComplete || anyFailed || anyLimited -> Status.LIMITED
-            else -> Status.COMPLETE
-        }
-        return Report(
-            references = references,
-            invoked = invoked,
-            methodCount = methodCount,
-            inspectedCodeItems = inspectedCodeItems,
-            complete = allComplete && !anyFailed && !anyLimited,
-            note = notes.firstOrNull().orEmpty(),
-            status = status,
-            inheritedInvoked = inheritedInvoked,
-            indirectInvoked = indirectInvoked,
-            classParents = mergedParents,
-            unresolvedInvokedMethods = unresolved
-        )
+    }
+
+    internal fun mergeReports(reports: List<Report>): Report {
+        if (reports.isEmpty()) return Report(emptySet(), emptySet(), 0, 0, true, status = Status.COMPLETE)
+        val acc = ReportAccumulator()
+        for (r in reports) acc.add(r)
+        return acc.build()
     }
 
     fun analyze(raw: ByteArray, maxCodeItems: Int = 12_000, maxInstructions: Int = 1_000_000): Report {
@@ -271,14 +306,42 @@ internal object DexLite {
                 val name = string(i32(at + 4))
                 return owner to name
             }
-            fun methodCategory(index: Int): String? {
-                val (owner, name) = methodDescriptor(index) ?: return null
-                return category(owner, name) ?: resolveInheritedCategory(owner, name, classParents)
+            // Memoize methodId -> category kind (0=unknown, 1=none, 2=direct, 3=inherited)
+            // so inspectCode avoids re-decoding strings, lowercasing, and repeating BFS per invoke.
+            val catKind = ByteArray(methodIds)
+            val catValue = HashMap<Int, String>()
+            fun classifyMethod(index: Int): Byte {
+                if (index !in 0 until methodIds) return 1
+                val cached = catKind[index]
+                if (cached.toInt() != 0) return cached
+                val desc = methodDescriptor(index)
+                if (desc == null) {
+                    catKind[index] = 1
+                    return 1
+                }
+                val (owner, name) = desc
+                val direct = category(owner, name)
+                if (direct != null) {
+                    catKind[index] = 2
+                    catValue[index] = direct
+                    return 2
+                }
+                val inherited = resolveInheritedCategory(owner, name, classParents)
+                if (inherited != null) {
+                    catKind[index] = 3
+                    catValue[index] = inherited
+                    return 3
+                }
+                catKind[index] = 1
+                return 1
             }
             // Reference table is cheap to enumerate, but is weaker than an invoke instruction.
             for (id in 0 until methodIds) {
                 if (id % 2048 == 0 && System.nanoTime() >= deadline) throw LimitReached("DEX metadata time budget reached")
-                methodCategory(id)?.let { references += it }
+                val kind = classifyMethod(id)
+                if (kind == 2.toByte() || kind == 3.toByte()) {
+                    catValue[id]?.let { references += it }
+                }
             }
             var instructionCount = 0
             fun unitLength(at: Int, last: Int): Int {
@@ -343,26 +406,36 @@ internal object DexLite {
                                 indirectInvoked += "reflection"
                                 sawReflection = true
                             }
-                            val desc = methodDescriptor(u16(pos + 2))
-                            if (desc != null) {
-                                val (owner, name) = desc
-                                val direct = category(owner, name)
-                                if (direct != null) {
-                                    invoked += direct
-                                    if (isIndirectCategory(direct)) indirectInvoked += direct
-                                    if (direct == "reflection") sawReflection = true
-                                } else {
-                                    val inherited = resolveInheritedCategory(owner, name, classParents)
-                                    if (inherited != null) {
-                                        inheritedInvoked += inherited
-                                        if (isIndirectCategory(inherited)) indirectInvoked += inherited
-                                        if (inherited == "reflection") sawReflection = true
-                                    } else if (unresolvedInvoked.size < MAX_UNRESOLVED_INVOKES &&
-                                        owner.startsWith("L") &&
-                                        !owner.startsWith("Ljava/") &&
-                                        !owner.startsWith("Lkotlin/")
-                                    ) {
-                                        unresolvedInvoked.add(owner to name)
+                            val methodIdx = u16(pos + 2)
+                            if (methodIdx in 0 until methodIds) {
+                                when (classifyMethod(methodIdx).toInt()) {
+                                    2 -> {
+                                        val direct = catValue[methodIdx]
+                                        if (direct != null) {
+                                            invoked += direct
+                                            if (isIndirectCategory(direct)) indirectInvoked += direct
+                                            if (direct == "reflection") sawReflection = true
+                                        }
+                                    }
+                                    3 -> {
+                                        val inherited = catValue[methodIdx]
+                                        if (inherited != null) {
+                                            inheritedInvoked += inherited
+                                            if (isIndirectCategory(inherited)) indirectInvoked += inherited
+                                            if (inherited == "reflection") sawReflection = true
+                                        }
+                                    }
+                                    else -> if (unresolvedInvoked.size < MAX_UNRESOLVED_INVOKES) {
+                                        val desc = methodDescriptor(methodIdx)
+                                        if (desc != null) {
+                                            val (owner, name) = desc
+                                            if (owner.startsWith("L") &&
+                                                !owner.startsWith("Ljava/") &&
+                                                !owner.startsWith("Lkotlin/")
+                                            ) {
+                                                unresolvedInvoked.add(owner to name)
+                                            }
+                                        }
                                     }
                                 }
                             }

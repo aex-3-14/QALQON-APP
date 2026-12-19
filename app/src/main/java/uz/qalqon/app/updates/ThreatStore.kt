@@ -1,5 +1,6 @@
 package uz.qalqon.app.updates
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import uz.qalqon.app.core.DebugLog
 import java.io.File
@@ -36,8 +37,30 @@ object ThreatStore {
         val uniqueTotal: Int = droidware.countUniqueCombined(malwareBazaar)
     )
 
+    private const val MAX_PRELOAD_WAITERS = 32
     private val gate = Any()
     private val preloadStarted = AtomicBoolean(false)
+    private val isLoading = AtomicBoolean(false)
+    private val preloadWaiters = ArrayList<() -> Unit>()
+
+    @Suppress("DEPRECATION")
+    fun onTrimMemory(level: Int): Boolean {
+        // TRIM_MEMORY_UI_HIDDEN (20) is numerically higher than TRIM_MEMORY_RUNNING_CRITICAL (15),
+        // so check running-critical explicitly to avoid unloading ThreatDB when merely backgrounding.
+        val shouldUnload = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        return if (shouldUnload) unload() else false
+    }
+
+    /** Releases the ~4 MiB in-memory hash index when idle so low-RAM phones can reclaim memory. */
+    fun unload(): Boolean {
+        if (isLoading.get() || loaded == null) return false
+        loaded = null
+        synchronized(preloadWaiters) {
+            if (loaded == null && !isLoading.get()) preloadStarted.set(false)
+        }
+        return true
+    }
 
     @Volatile private var loaded: LoadedDatabases? = null
     @Volatile private var legacyCleaned = false
@@ -120,21 +143,32 @@ object ThreatStore {
             return
         }
         val appCtx = c.applicationContext
-        if (!preloadStarted.compareAndSet(false, true)) {
-            if (onLoaded != null) {
-                Thread({
-                    ensureLoaded(appCtx)
-                    onLoaded()
-                }, "QALQON-HashIndexWait").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+        val shouldStartLoader = synchronized(preloadWaiters) {
+            if (loaded != null) {
+                null
+            } else {
+                if (onLoaded != null && preloadWaiters.size < MAX_PRELOAD_WAITERS) {
+                    preloadWaiters.add(onLoaded)
+                }
+                preloadStarted.compareAndSet(false, true)
             }
+        }
+        if (shouldStartLoader == null) {
+            onLoaded?.invoke()
             return
         }
+        if (!shouldStartLoader) return
         Thread({
             try {
                 ensureLoaded(appCtx)
-                onLoaded?.invoke()
             } finally {
-                if (loaded == null) preloadStarted.set(false)
+                val callbacks = synchronized(preloadWaiters) {
+                    if (loaded == null) preloadStarted.set(false)
+                    preloadWaiters.toList().also { preloadWaiters.clear() }
+                }
+                for (cb in callbacks) {
+                    runCatching { cb() }
+                }
             }
         }, "QALQON-HashIndexLoad").apply {
             isDaemon = true
@@ -149,34 +183,39 @@ object ThreatStore {
         ensure(context)
         return synchronized(gate) {
             loaded?.let { return@synchronized it }
-            val droidware = loadAssetIndex(context, DROIDWARE_ASSET, initialCapacity = 131_072, required = true)
-            val malwareBazaar = loadMalwareBazaarAsset(context)
-            if (droidware == null || malwareBazaar == null) {
-                // Transient I/O error: do not permanently cache an empty database or overwrite counts.
-                return@synchronized LoadedDatabases(
-                    droidware ?: CompactHashIndex.EMPTY,
-                    malwareBazaar ?: CompactHashIndex.EMPTY
+            isLoading.set(true)
+            try {
+                val droidware = loadAssetIndex(context, DROIDWARE_ASSET, initialCapacity = 124_685, required = true)
+                val malwareBazaar = loadMalwareBazaarAsset(context)
+                if (droidware == null || malwareBazaar == null) {
+                    // Transient I/O error: do not permanently cache an empty database or overwrite counts.
+                    return@synchronized LoadedDatabases(
+                        droidware ?: CompactHashIndex.EMPTY,
+                        malwareBazaar ?: CompactHashIndex.EMPTY
+                    )
+                }
+                val uniqueTotal = droidware.countUniqueCombined(malwareBazaar)
+                val result = LoadedDatabases(droidware, malwareBazaar, uniqueTotal)
+                loaded = result
+
+                metaPrefs(context).edit()
+                    .putLong("revision", BUNDLED_DB_REVISION)
+                    .putInt("droidware_count", droidware.size)
+                    .putInt("malwarebazaar_count", malwareBazaar.size)
+                    .putInt("unique_total_count", uniqueTotal)
+                    .apply()
+
+                val totalBytes = droidware.memoryBytes() + malwareBazaar.memoryBytes()
+                val totalMiB = String.format(Locale.US, "%.2f", totalBytes / (1024.0 * 1024.0))
+                DebugLog.info(
+                    context,
+                    "ThreatDB",
+                    "Loaded offline indexes: droidware=${droidware.size}, malwarebazaar=${malwareBazaar.size}, unique=$uniqueTotal ($totalMiB MiB RAM)"
                 )
+                result
+            } finally {
+                isLoading.set(false)
             }
-            val uniqueTotal = droidware.countUniqueCombined(malwareBazaar)
-            val result = LoadedDatabases(droidware, malwareBazaar, uniqueTotal)
-            loaded = result
-
-            metaPrefs(context).edit()
-                .putLong("revision", BUNDLED_DB_REVISION)
-                .putInt("droidware_count", droidware.size)
-                .putInt("malwarebazaar_count", malwareBazaar.size)
-                .putInt("unique_total_count", uniqueTotal)
-                .apply()
-
-            val totalBytes = droidware.memoryBytes() + malwareBazaar.memoryBytes()
-            val totalMiB = String.format(Locale.US, "%.2f", totalBytes / (1024.0 * 1024.0))
-            DebugLog.info(
-                context,
-                "ThreatDB",
-                "Loaded offline indexes: droidware=${droidware.size}, malwarebazaar=${malwareBazaar.size}, unique=$uniqueTotal ($totalMiB MiB RAM)"
-            )
-            result
         }
     }
 
