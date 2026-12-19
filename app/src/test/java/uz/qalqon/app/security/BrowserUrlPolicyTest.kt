@@ -338,11 +338,15 @@ class BrowserUrlPolicyTest {
     }
 
     @Test
-    fun leaveSiteSuppressesRepeatWarningsAcrossEventsAndBrowserReopen() {
+    fun leaveSiteSuppressesBrieflyThenRewarnsOnResetOrReopenAfterTtl() {
         val chrome = "com.android.chrome"
         val launcher = "com.google.android.apps.nexuslauncher"
         val self = "uz.qalqon.security"
-        val suppressor = BrowserUrlPolicy.LeaveSuppressor()
+        val nowMs = AtomicLong(1_000L)
+        val suppressor = BrowserUrlPolicy.LeaveSuppressor(
+            ttlMs = BrowserUrlPolicy.LeaveSuppressor.DEFAULT_SUPPRESS_TTL_MS,
+            clockMs = { nowMs.get() }
+        )
         val blockedObs = BrowserUrlPolicy.classifyUrlBarText(
             "https://evil-phish.uz/login?id=1",
             nodeVisible = true,
@@ -356,19 +360,93 @@ class BrowserUrlPolicyTest {
 
         suppressor.recordLeave(chrome, blockedObs.extracted.asciiHost)
 
-        // Repeated Accessibility events during Back transition and browser reopen remain suppressed.
+        // During the Back transition window, repeated events on the same host remain suppressed.
+        assertTrue(suppressor.hasAny())
         assertTrue(suppressor.isSuppressed(chrome, "evil-phish.uz"))
         assertTrue(suppressor.onBrowserObservation(chrome, blockedObs))
         assertTrue(suppressor.onBrowserObservation(chrome, wwwObs))
         assertFalse(suppressor.onBrowserObservation(chrome, BrowserUrlPolicy.UrlBarObservation.Unavailable))
         assertTrue(suppressor.isSuppressed(chrome, "evil-phish.uz"))
 
-        // Switching to the launcher resets active overlay state without clearing dismissedHostByPackage.
+        // Switching to the launcher triggers resetBrowserGuardState(clearDismissedHosts = true),
+        // clearing suppression so reopening the same phishing tab warns again immediately.
         assertTrue(BrowserUrlPolicy.shouldResetOnOtherPackage(launcher, launcher, self))
-        assertTrue(suppressor.isSuppressed(chrome, "evil-phish.uz"))
+        suppressor.clear()
+        assertFalse(suppressor.hasAny())
+        assertFalse(suppressor.isSuppressed(chrome, "evil-phish.uz"))
+        assertFalse(suppressor.onBrowserObservation(chrome, blockedObs))
 
-        // Reopening Chrome onto the same tab keeps the warning suppressed.
-        assertTrue(suppressor.onBrowserObservation(chrome, blockedObs))
+        // Even if no launcher event arrives (e.g. scope narrowed after overlay hide), TTL expiry
+        // prevents permanent suppression when returning to or reopening the same phishing tab.
+        suppressor.recordLeave(chrome, blockedObs.extracted.asciiHost)
+        nowMs.addAndGet(BrowserUrlPolicy.LeaveSuppressor.DEFAULT_SUPPRESS_TTL_MS - 1L)
+        assertTrue(suppressor.isSuppressed(chrome, "evil-phish.uz"))
+        nowMs.addAndGet(1L)
+        assertFalse(suppressor.hasAny())
+        assertFalse(suppressor.isSuppressed(chrome, "evil-phish.uz"))
+        assertFalse(suppressor.onBrowserObservation(chrome, blockedObs))
+    }
+
+    private class HierarchyNode(
+        val className: String?,
+        val password: Boolean = false,
+        val parent: HierarchyNode? = null,
+        val throwOnParent: Boolean = false
+    ) {
+        var recycledCount = 0
+    }
+
+    @Test
+    fun probeHierarchyRejectsWebViewGeckoViewPasswordDeepAndFailingAncestors() {
+        fun check(node: HierarchyNode, maxDepth: Int = BrowserUrlPolicy.MAX_URL_BAR_ANCESTOR_DEPTH): Boolean =
+            BrowserUrlPolicy.isInsideWebOrPasswordHierarchy(
+                node = node,
+                classNameOf = { it.className },
+                isPasswordOf = { it.password },
+                parentOf = {
+                    if (it.throwOnParent) throw SecurityException("stale") else it.parent
+                },
+                recycle = { it.recycledCount++ },
+                maxDepth = maxDepth
+            )
+
+        // Real native toolbar node outside any WebView is accepted and ancestors are recycled once.
+        val decor = HierarchyNode("com.android.internal.policy.DecorView")
+        val frame = HierarchyNode("android.widget.FrameLayout", parent = decor)
+        val toolbar = HierarchyNode("org.chromium.chrome.browser.toolbar.top.ToolbarPhone", parent = frame)
+        val urlBar = HierarchyNode("android.widget.EditText", parent = toolbar)
+        assertFalse(check(urlBar))
+        assertEquals(0, urlBar.recycledCount)
+        assertEquals(1, toolbar.recycledCount)
+        assertEquals(1, frame.recycledCount)
+        assertEquals(1, decor.recycledCount)
+
+        // Spoofed DOM node with id="...:id/url_bar" inside WebView is rejected.
+        val webView = HierarchyNode("android.webkit.WebView", parent = frame)
+        val domDiv = HierarchyNode("android.view.View", parent = webView)
+        val spoofedUrlBar = HierarchyNode("android.widget.TextView", parent = domDiv)
+        assertTrue(check(spoofedUrlBar))
+        assertEquals(0, spoofedUrlBar.recycledCount)
+        assertEquals(1, domDiv.recycledCount)
+        assertEquals(1, webView.recycledCount)
+
+        // Case-insensitive WebView / GeckoView and direct WebView nodes are rejected.
+        assertTrue(check(HierarchyNode("org.chromium.webview.Container")))
+        assertTrue(check(HierarchyNode("android.widget.TextView", parent = HierarchyNode("org.mozilla.geckoview.GeckoView"))))
+
+        // Nodes inside a password hierarchy are rejected.
+        assertTrue(check(HierarchyNode("android.widget.TextView", parent = HierarchyNode("android.widget.EditText", password = true))))
+        assertTrue(check(HierarchyNode("android.widget.EditText", password = true)))
+
+        // Deep DOM nesting exceeding maxDepth fails closed.
+        var deepNode = HierarchyNode("android.widget.FrameLayout")
+        repeat(BrowserUrlPolicy.MAX_URL_BAR_ANCESTOR_DEPTH + 2) {
+            deepNode = HierarchyNode("android.view.View", parent = deepNode)
+        }
+        assertTrue(check(deepNode))
+
+        // Parent lookup failure fails closed.
+        assertTrue(check(HierarchyNode("android.widget.TextView", throwOnParent = true)))
     }
 
     @Test

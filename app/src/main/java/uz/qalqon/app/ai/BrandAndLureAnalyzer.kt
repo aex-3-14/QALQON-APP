@@ -541,7 +541,7 @@ internal class BrandAndLureAnalyzer private constructor(
         )
 
         private val ASCII_LABEL_RE = Regex("""^[a-z0-9](?:[a-z0-9-_]{0,61}[a-z0-9])?$""")
-        private val HOST_SPLIT_RE = Regex("""[\s/,?#]+""")
+        private val HOST_SPLIT_RE = Regex("""[\s/\\,?#]+""")
         private val IPV4_RE = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private val INTERIOR_LEET_RE = Regex("""[a-z][0134578][a-z]""")
         private val LEADING_LEET_RE = Regex("""^[0134578][a-z]{3,}$""")
@@ -825,8 +825,22 @@ internal class BrandAndLureAnalyzer private constructor(
             hasMixedLeetspeakToken = false
         )
 
+        private fun normalizeIdnaDots(s: String): String {
+            if (s.indexOf('\u3002') < 0 && s.indexOf('\uFF0E') < 0 && s.indexOf('\uFF61') < 0) return s
+            val sb = StringBuilder(s.length)
+            for (ch in s) {
+                sb.append(
+                    when (ch) {
+                        '\u3002', '\uFF0E', '\uFF61' -> '.'
+                        else -> ch
+                    }
+                )
+            }
+            return sb.toString()
+        }
+
         private fun extractHostname(raw: String): String {
-            var s = raw.trim().replace("[.]", ".").replace("(.)", ".")
+            var s = normalizeIdnaDots(raw.trim()).replace("[.]", ".").replace("(.)", ".")
             if (s.isEmpty()) return ""
             val schemeIdx = s.indexOf("://")
             if (schemeIdx >= 0) {

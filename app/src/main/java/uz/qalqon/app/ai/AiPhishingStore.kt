@@ -6,17 +6,23 @@ import android.content.Context
 import android.os.PowerManager
 import android.os.SystemClock
 import uz.qalqon.app.core.DebugLog
+import java.io.EOFException
 import java.io.FileInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.nio.channels.ClosedByInterruptException
 import java.nio.channels.FileChannel
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipException
 
 /**
  * Android asset loader and swift offload/reload singleton manager for the offline FUSION-3 AI phishing model.
@@ -161,18 +167,135 @@ internal class IdleOffloadController(
 object AiPhishingStore {
     enum class Status { LOADING, READY, UNAVAILABLE }
 
+    internal enum class FailureAction { ABORT_INTERRUPTED, RETRY_LATER, MARK_UNAVAILABLE }
+
+    internal const val MAX_TRANSIENT_FAILURES = 3
+    internal const val TRANSIENT_RETRY_BASE_MS = 1_000L
+
+    internal fun isCancellationOrInterruption(err: Throwable?): Boolean {
+        var cur: Throwable? = err
+        var hops = 0
+        while (cur != null && hops++ < 8) {
+            if (cur is InterruptedException ||
+                cur is CancellationException ||
+                cur is ClosedByInterruptException ||
+                (cur is InterruptedIOException && cur !is SocketTimeoutException)
+            ) {
+                return true
+            }
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
+        }
+        return false
+    }
+
+    internal fun isUnrecoverableAssetError(err: Throwable?): Boolean {
+        var cur: Throwable? = err
+        var hops = 0
+        while (cur != null && hops++ < 8) {
+            if (cur is FileNotFoundException ||
+                cur is SecurityException ||
+                cur is IllegalStateException ||
+                cur is EOFException ||
+                cur is ZipException ||
+                cur is IllegalArgumentException
+            ) {
+                return true
+            }
+            val next = cur.cause
+            if (next === cur) break
+            cur = next
+        }
+        return false
+    }
+
+    /**
+     * Lifecycle status guard ensuring interruption/cancellation never bricks the store as
+     * [Status.UNAVAILABLE], reserving [Status.UNAVAILABLE] for genuinely unrecoverable
+     * missing/corrupted assets or exhausted transient retries with bounded exponential backoff.
+     */
+    internal class LoadStatusGuard(
+        private val maxTransientFailures: Int = MAX_TRANSIENT_FAILURES,
+        private val baseBackoffMs: Long = TRANSIENT_RETRY_BASE_MS,
+        private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    ) {
+        private val lock = Any()
+
+        @Volatile var status: Status = Status.LOADING
+            private set
+        @Volatile var failureReason: String? = null
+            private set
+        private var transientFailures: Int = 0
+        private var lastFailureAtMs: Long = 0L
+        private var backoffMs: Long = 0L
+
+        fun canAttempt(): Boolean {
+            if (status == Status.UNAVAILABLE) return false
+            return synchronized(lock) {
+                if (status == Status.UNAVAILABLE) return@synchronized false
+                if (transientFailures == 0 || backoffMs <= 0L) return@synchronized true
+                val elapsed = clockMs() - lastFailureAtMs
+                elapsed !in 0L until backoffMs
+            }
+        }
+
+        fun onReady() {
+            synchronized(lock) {
+                status = Status.READY
+                failureReason = null
+                transientFailures = 0
+                lastFailureAtMs = 0L
+                backoffMs = 0L
+            }
+        }
+
+        fun onSuccess() {
+            synchronized(lock) {
+                transientFailures = 0
+                lastFailureAtMs = 0L
+                backoffMs = 0L
+            }
+        }
+
+        fun onFailure(message: String, err: Throwable?): FailureAction {
+            if (isCancellationOrInterruption(err)) {
+                Thread.currentThread().interrupt()
+                return FailureAction.ABORT_INTERRUPTED
+            }
+            val reason = err?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" } ?: message
+            return synchronized(lock) {
+                if (err == null || isUnrecoverableAssetError(err)) {
+                    status = Status.UNAVAILABLE
+                    failureReason = reason
+                    return@synchronized FailureAction.MARK_UNAVAILABLE
+                }
+                val count = transientFailures + 1
+                transientFailures = count
+                failureReason = reason
+                if (count >= maxTransientFailures) {
+                    status = Status.UNAVAILABLE
+                    FailureAction.MARK_UNAVAILABLE
+                } else {
+                    lastFailureAtMs = clockMs()
+                    backoffMs = baseBackoffMs shl (count - 1).coerceAtMost(4)
+                    FailureAction.RETRY_LATER
+                }
+            }
+        }
+    }
+
     const val ASSET_DIR = "ai_model"
     const val DEFAULT_IDLE_OFFLOAD_MS = 360_000L
     const val SCREEN_OFF_OFFLOAD_MS = 30_000L
 
     private val gate = Any()
+    private val loadStatus = LoadStatusGuard()
     private val preloadStarted = AtomicBoolean(false)
     private val lastLoggedLoadCount = AtomicInteger(0)
     private val offloadEpoch = AtomicLong(0L)
 
     @Volatile private var loaded: PhishingDomainClassifier? = null
-    @Volatile private var currentStatus: Status = Status.LOADING
-    @Volatile private var failureReason: String? = null
     @Volatile private var cachedBundledVersion: String? = null
     @Volatile private var appContextRef: Context? = null
 
@@ -248,19 +371,19 @@ object AiPhishingStore {
     )
 
     /** Current lifecycle verification state of the offline phishing model. */
-    fun status(): Status = currentStatus
+    fun status(): Status = loadStatus.status
 
-    /** True when model verification, loading, or inference failed. */
-    fun isUnavailable(): Boolean = currentStatus == Status.UNAVAILABLE
+    /** True when model verification or asset integrity failed unrecoverably. */
+    fun isUnavailable(): Boolean = loadStatus.status == Status.UNAVAILABLE
 
-    fun failureReason(): String? = failureReason
+    fun failureReason(): String? = loadStatus.failureReason
 
     /** True only while heavy ML weights are currently resident in RAM (false when offloaded). */
     fun isWeightsLoaded(): Boolean = loaded?.isWeightsLoaded == true
 
     /** Lock-free read for the DNS VPN packet hot path. Never blocks packet processing. */
     fun getIfLoaded(): PhishingDomainClassifier? =
-        if (currentStatus == Status.READY) loaded else null
+        if (loadStatus.status == Status.READY) loaded else null
 
     fun bundleVersion(): String = loaded?.bundleVersion.orEmpty()
 
@@ -288,14 +411,16 @@ object AiPhishingStore {
     private val preloadWaiters = ArrayList<() -> Unit>()
 
     fun preloadAsync(c: Context, onLoaded: (() -> Unit)? = null) {
-        if (currentStatus == Status.READY || currentStatus == Status.UNAVAILABLE) {
+        val statusNow = loadStatus.status
+        if (statusNow == Status.READY || statusNow == Status.UNAVAILABLE) {
             onLoaded?.invoke()
             return
         }
         val appCtx = c.applicationContext
         appContextRef = appCtx
         val shouldStartLoader = synchronized(preloadWaiters) {
-            if (currentStatus == Status.READY || currentStatus == Status.UNAVAILABLE) {
+            val s = loadStatus.status
+            if (s == Status.READY || s == Status.UNAVAILABLE) {
                 null
             } else {
                 if (onLoaded != null && preloadWaiters.size < MAX_PRELOAD_WAITERS) {
@@ -314,7 +439,7 @@ object AiPhishingStore {
                 ensureReady(appCtx)
             } finally {
                 val callbacks = synchronized(preloadWaiters) {
-                    if (currentStatus == Status.LOADING) preloadStarted.set(false)
+                    if (loadStatus.status == Status.LOADING) preloadStarted.set(false)
                     preloadWaiters.toList().also { preloadWaiters.clear() }
                 }
                 for (cb in callbacks) {
@@ -332,19 +457,19 @@ object AiPhishingStore {
      * and warmed up with a real test prediction before returning it.
      */
     fun ensureReady(c: Context): PhishingDomainClassifier? {
-        if (currentStatus == Status.READY) {
+        if (loadStatus.status == Status.READY) {
             loaded?.let { return it }
         }
-        if (currentStatus == Status.UNAVAILABLE) return null
+        if (!loadStatus.canAttempt()) return null
         val appCtx = c.applicationContext
         appContextRef = appCtx
         return synchronized(gate) {
-            if (currentStatus == Status.READY) {
+            if (loadStatus.status == Status.READY) {
                 loaded?.let { return@synchronized it }
             }
-            if (currentStatus == Status.UNAVAILABLE) return@synchronized null
+            if (!loadStatus.canAttempt()) return@synchronized null
             val startMs = System.currentTimeMillis()
-            val classifier = runCatching {
+            val classifier = try {
                 PhishingDomainClassifier.load(
                     lazyLoad = true,
                     openMappedAsset = { fileName -> openMappedBundledAsset(appCtx, fileName) },
@@ -352,21 +477,19 @@ object AiPhishingStore {
                 ) { fileName ->
                     openBundledAsset(appCtx, fileName)
                 }
-            }.onFailure { err ->
-                markUnavailableLocked(appCtx, "Failed initializing offline phishing AI model", err)
-            }.getOrNull()
-            if (classifier != null) {
-                loaded = classifier
-                lastLoggedLoadCount.set(classifier.loadCount)
-                currentStatus = Status.READY
-                failureReason = null
-                val elapsed = System.currentTimeMillis() - startMs
-                DebugLog.info(
-                    appCtx,
-                    "AiModel",
-                    "Initialized lightweight offline phishing shell ${classifier.bundleVersion} (ORT ${classifier.ortVersion}, blocklist=${classifier.localBlocklistSize}, lazy weights) in ${elapsed}ms"
-                )
+            } catch (err: Throwable) {
+                handleLoadFailureLocked(appCtx, "Failed initializing offline phishing AI model", err)
+                return@synchronized null
             }
+            loaded = classifier
+            lastLoggedLoadCount.set(classifier.loadCount)
+            loadStatus.onReady()
+            val elapsed = System.currentTimeMillis() - startMs
+            DebugLog.info(
+                appCtx,
+                "AiModel",
+                "Initialized lightweight offline phishing shell ${classifier.bundleVersion} (ORT ${classifier.ortVersion}, blocklist=${classifier.localBlocklistSize}, lazy weights) in ${elapsed}ms"
+            )
             classifier
         }
     }
@@ -384,19 +507,23 @@ object AiPhishingStore {
      * automatic idle offload timer.
      */
     fun ensureLoaded(c: Context): PhishingDomainClassifier? {
-        if (currentStatus == Status.UNAVAILABLE) return null
+        if (!loadStatus.canAttempt()) return null
         val appCtx = c.applicationContext
         val classifier = ensureReady(appCtx) ?: return null
         if (!classifier.isWeightsLoaded) {
+            if (!loadStatus.canAttempt()) return null
             val startEpoch = offloadEpoch.get()
-            val loadResult = runCatching { classifier.loadWeightsDetailed() }
-                .onFailure { err ->
-                    markUnavailable(appCtx, "Failed loading offline phishing ML weights", err)
-                }.getOrNull() ?: return null
-            if (!classifier.isModelVerified) {
-                markUnavailable(appCtx, "Offline phishing AI model failed integrity verification", null)
+            val loadResult = try {
+                classifier.loadWeightsDetailed()
+            } catch (err: Throwable) {
+                handleLoadFailure(appCtx, "Failed loading offline phishing ML weights", err)
                 return null
             }
+            if (!classifier.isModelVerified) {
+                handleLoadFailure(appCtx, "Offline phishing AI model failed integrity verification", null)
+                return null
+            }
+            loadStatus.onSuccess()
             if (offloadEpoch.get() != startEpoch) {
                 // An explicit offload (user_disabled / vpn_stopped) raced with this load.
                 offload(appCtx, reason = "user_disabled_pending")
@@ -421,15 +548,19 @@ object AiPhishingStore {
      * and LRU cache before waking heavy ML weights, and arming idle offload if woken.
      */
     fun assess(c: Context, rawInput: String, profile: SensitivityProfile): Assessment? {
-        if (currentStatus == Status.UNAVAILABLE) return null
+        if (loadStatus.status == Status.UNAVAILABLE) return null
         val appCtx = c.applicationContext
         val classifier = ensureReady(appCtx) ?: return null
+        if (!classifier.isWeightsLoaded && !loadStatus.canAttempt()) return null
         val prevLoadCount = classifier.loadCount
-        val result = runCatching { classifier.assess(rawInput, profile) }
-            .onFailure { err ->
-                markUnavailable(appCtx, "Failed assessing domain with offline model", err)
-            }.getOrNull()
-        if (currentStatus == Status.UNAVAILABLE) return null
+        val result = try {
+            classifier.assess(rawInput, profile)
+        } catch (err: Throwable) {
+            handleLoadFailure(appCtx, "Failed assessing domain with offline model", err)
+            return null
+        }
+        if (loadStatus.status == Status.UNAVAILABLE) return null
+        loadStatus.onSuccess()
         if (classifier.isWeightsLoaded) {
             val newLoadCount = classifier.loadCount
             if (newLoadCount > prevLoadCount && tryMarkLoadLogged(newLoadCount)) {
@@ -446,22 +577,35 @@ object AiPhishingStore {
         return result
     }
 
-    private fun markUnavailable(appCtx: Context, message: String, err: Throwable?) {
+    private fun handleLoadFailure(appCtx: Context, message: String, err: Throwable?) {
+        if (isCancellationOrInterruption(err)) {
+            Thread.currentThread().interrupt()
+            DebugLog.info(appCtx, "AiModel", "$message aborted by interruption/cancellation; remaining recoverable")
+            return
+        }
         synchronized(gate) {
-            markUnavailableLocked(appCtx, message, err)
+            handleLoadFailureLocked(appCtx, message, err)
         }
     }
 
-    private fun markUnavailableLocked(appCtx: Context, message: String, err: Throwable?) {
-        cancelIdleOffload()
-        cancelScreenOffOffload()
-        lastLoggedLoadCount.set(0)
-        val prev = loaded
-        loaded = null
-        currentStatus = Status.UNAVAILABLE
-        failureReason = err?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" } ?: message
-        runCatching { prev?.offload() }
-        DebugLog.error(appCtx, "AiModel", message, err)
+    private fun handleLoadFailureLocked(appCtx: Context, message: String, err: Throwable?) {
+        when (loadStatus.onFailure(message, err)) {
+            FailureAction.ABORT_INTERRUPTED -> {
+                DebugLog.info(appCtx, "AiModel", "$message aborted by interruption/cancellation; remaining recoverable")
+            }
+            FailureAction.RETRY_LATER -> {
+                DebugLog.error(appCtx, "AiModel", "$message (transient; will retry after backoff)", err)
+            }
+            FailureAction.MARK_UNAVAILABLE -> {
+                cancelIdleOffload()
+                cancelScreenOffOffload()
+                lastLoggedLoadCount.set(0)
+                val prev = loaded
+                loaded = null
+                runCatching { prev?.offload() }
+                DebugLog.error(appCtx, "AiModel", message, err)
+            }
+        }
     }
 
     /** Refreshes the idle auto-offload countdown after a warm ML inference. */

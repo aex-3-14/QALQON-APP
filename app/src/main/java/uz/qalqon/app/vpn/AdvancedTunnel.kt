@@ -50,7 +50,7 @@ internal class AdvancedTunnel(
                     val any = InetAddress.getByAddress(ByteArray(source.size))
                     uid = connectivity.getConnectionOwnerUid(proto, local, InetSocketAddress(any, 0))
                 }
-                uid !in browserUids || addresses.allows(remote.address, remote.port)
+                addresses.allowsForUid(uid, remote.address, remote.port, browserUids, Process.INVALID_UID)
             } catch (_: Exception) {
                 // Do not propagate exceptions through the native callback.
                 fail()
@@ -80,6 +80,15 @@ internal class AdvancedTunnel(
         // 40-byte ACKs do not copy a full 1600-byte read buffer into native memory.
         val wire = if (length <= packet.size / 2) packet.copyOf(length) else packet
         engine.inject(wire, length.toLong())
+    }
+
+    fun revokeDomain(domain: String) {
+        val revoked = addresses.revokeDomain(domain)
+        if (closed.get() || revoked.isEmpty()) return
+        for (address in revoked) {
+            if (closed.get()) return
+            runCatching { engine.closeDestination(address.address) }
+        }
     }
 
     fun networkChanged() {

@@ -102,6 +102,15 @@ class DomainSessionPolicyTest {
     }
 
     @Test
+    fun blockDomainTriggersRelayRevocationCallback() {
+        val revokedDomains = mutableListOf<String>()
+        DomainSessionPolicy.registerDnsCacheEvictor { revokedDomains.add(it) }
+        DomainSessionPolicy.blockDomain("WWW.EVIL-PHISH.UZ.")
+        assertEquals(listOf("www.evil-phish.uz"), revokedDomains)
+        assertTrue(DomainSessionPolicy.isSessionBlocked("www.evil-phish.uz"))
+    }
+
+    @Test
     fun temporaryBypassOverridesSessionAndQuad9BlocksAndHandlesWwwCounterpart() {
         DomainSessionPolicy.blockDomain("fp-site.example")
         DomainSessionPolicy.recordQuad9Block("www.fp-site.example")

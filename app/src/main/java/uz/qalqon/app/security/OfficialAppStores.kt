@@ -45,8 +45,6 @@ object OfficialAppStores {
         "com.miui.packageinstaller",
         "com.oplus.appdetail",
         "com.coloros.appdetail",
-        "com.vivo.appinstaller",
-        "com.huawei.appinstaller",
         "com.android.shell"
     )
 

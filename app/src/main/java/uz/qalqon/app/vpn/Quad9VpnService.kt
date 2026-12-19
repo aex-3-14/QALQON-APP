@@ -70,6 +70,9 @@ class Quad9VpnService : VpnService() {
             private set
         @Volatile var isWaitingForNetwork = false
             private set
+
+        internal fun buildBusyServfailPacket(packet: PacketCodec.Request): ByteArray =
+            PacketCodec.reply(packet, PacketCodec.servfail(packet.request))
     }
     @Volatile private var alive = false
     @Volatile private var starting = false
@@ -900,6 +903,10 @@ class Quad9VpnService : VpnService() {
                     if (alive && tun === descriptor) {
                         recordBusy()
                         maybeLogStats()
+                        val busyReply = buildBusyServfailPacket(packet)
+                        synchronized(sendLock) {
+                            if (alive && tun === descriptor) runCatching { output.write(busyReply) }
+                        }
                     }
                     return
                 }
@@ -1248,6 +1255,7 @@ class Quad9VpnService : VpnService() {
         val cacheEvictor: (String) -> Unit = { domain ->
             dnsCache.evictDomain(domain)
             systemDnsCache.evictDomain(domain)
+            relay?.revokeDomain(domain)
         }
         DomainSessionPolicy.registerDnsCacheEvictor(cacheEvictor)
         var lastAllowlistRestricted = Prefs.browserAllowlist(this) && AllowlistUpdater.count(this) > 0
@@ -1472,7 +1480,7 @@ class Quad9VpnService : VpnService() {
                         recordBusy()
                         maybeLogStats()
                     }
-                    val reply = PacketCodec.reply(packet, PacketCodec.servfail(packet.request))
+                    val reply = buildBusyServfailPacket(packet)
                     if (alive && tun === descriptor) synchronized(sendLock) {
                         if (tun === descriptor) runCatching { output.write(reply) }
                     }
@@ -1798,6 +1806,10 @@ class Quad9VpnService : VpnService() {
         runCatching { previousTun?.close() }
         thread?.interrupt()
         thread = null
+        if (!keepForeground) {
+            // Bump offloadEpoch before interrupting workers so any racing weight load offloads cleanly.
+            AiPhishingStore.offload(this, "vpn_stopped")
+        }
         workers.shutdownNow()
         startupClient?.close()
         startupClient = null
@@ -1817,7 +1829,6 @@ class Quad9VpnService : VpnService() {
         sendBroadcast(Intent(ACTION_STATE_CHANGED).setPackage(packageName))
         Notifier.updateStatus(this)
         if (!keepForeground) {
-            AiPhishingStore.offload(this, "vpn_stopped")
             foreground = false
             runCatching {
                 if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE)

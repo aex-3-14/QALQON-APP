@@ -17,7 +17,9 @@ import java.security.MessageDigest
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
@@ -171,6 +173,7 @@ class PhishingDomainClassifier private constructor(
 
                 val modelTrace = reloadTrace.newModelReadTrace()
                 val loadedModel = loadModelAndCreateSession(modelTrace, reloadTrace)
+                var handedOff = false
                 try {
                     if (needsWarmup) {
                         val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
@@ -180,16 +183,19 @@ class PhishingDomainClassifier private constructor(
                             "Invalid warmup prediction: $warmupProb"
                         }
                     }
-                } catch (t: Throwable) {
-                    runCatching { loadedModel.session.close() }
-                    loadedModel.mappedModelBuffer?.limit()
-                    throw t
-                }
-                reloadTrace.markWarmupDone()
-
-                sessionLock.write {
-                    isModelVerified = true
-                    weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Model load interrupted before commit")
+                    }
+                    reloadTrace.markWarmupDone()
+                    sessionLock.write {
+                        isModelVerified = true
+                        weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
+                        handedOff = true
+                    }
+                } finally {
+                    if (!handedOff) {
+                        closeLoadedModel(loadedModel)
+                    }
                 }
                 val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
                 lastLoadMs = elapsedMs
@@ -203,70 +209,58 @@ class PhishingDomainClassifier private constructor(
             // Lane 1: ORT model verification + OrtSession creation
             // Lane 2: Large token_priors.json.gz parsing (~25k entries)
             // Lane 3 (caller): PSL, brands, mapped Markov tables, suffix priors, infra taxonomy
-            val modelFuture = loadExecutor.submit(Callable {
-                loadModelAndCreateSession(modelTrace = null, reloadTrace = null)
-            })
-            val tokenFuture = loadExecutor.submit(Callable {
-                DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz"))
-            })
-            var loadedModel: LoadedModelSession? = null
-            try {
-                val psl = this.psl
-                val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
-                val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
-                val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
-                val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
-                val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
-                val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
-                val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
-                val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
+            loadParallelWithCleanup(
+                executor = loadExecutor,
+                loadModel = { loadModelAndCreateSession(modelTrace = null, reloadTrace = null) },
+                loadTokens = { DomainFeatureExtractor.TokenPriorTable.load(openAsset("token_priors.json.gz")) },
+                closeModel = Companion::closeLoadedModel,
+                runCaller = { awaitModel, awaitTokens ->
+                    val psl = this.psl
+                    val brands = BrandAndLureAnalyzer.load(openAsset("brands.json"))
+                    val markovIndex = MarkovBinaryIndex.open(openMarkovBuffer())
+                    val benignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_BENIGN)
+                    val phishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_PHISH)
+                    val mainstreamBenignMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_BENIGN)
+                    val mainstreamPhishMarkov = markovIndex.table(MarkovBinaryIndex.TABLE_MAINSTREAM_PHISH)
+                    val suffixPriors = DomainFeatureExtractor.SuffixPriorTable.load(openAsset("suffix_priors.json.gz"))
+                    val infraExtractor = InfraFeatureExtractor.load(openAsset(InfraFeatureExtractor.ASSET_FILE_NAME))
 
-                val tokenPriors = awaitFuture(tokenFuture)
-                val extractor = DomainFeatureExtractor(
-                    psl = psl,
-                    benignMarkov = benignMarkov,
-                    phishMarkov = phishMarkov,
-                    mainstreamBenignMarkov = mainstreamBenignMarkov,
-                    mainstreamPhishMarkov = mainstreamPhishMarkov,
-                    suffixPriors = suffixPriors,
-                    tokenPriors = tokenPriors,
-                    brandAndLure = brands,
-                    infraExtractor = infraExtractor
-                )
-                loadedModel = awaitFuture(modelFuture)
-                if (needsWarmup) {
-                    val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
-                    check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
-                    val (warmupProb, _) = runOrtInference(extractor, loadedModel.session, warmupNorm)
-                    check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
-                        "Invalid warmup prediction: $warmupProb"
+                    val tokenPriors = awaitTokens()
+                    val extractor = DomainFeatureExtractor(
+                        psl = psl,
+                        benignMarkov = benignMarkov,
+                        phishMarkov = phishMarkov,
+                        mainstreamBenignMarkov = mainstreamBenignMarkov,
+                        mainstreamPhishMarkov = mainstreamPhishMarkov,
+                        suffixPriors = suffixPriors,
+                        tokenPriors = tokenPriors,
+                        brandAndLure = brands,
+                        infraExtractor = infraExtractor
+                    )
+                    val loadedModel = awaitModel()
+                    if (needsWarmup) {
+                        val warmupNorm = BrandAndLureAnalyzer.normalizeDomain(WARMUP_PROBE_DOMAIN)
+                        check(warmupNorm.isValid) { "Invalid warmup probe domain: $WARMUP_PROBE_DOMAIN" }
+                        val (warmupProb, _) = runOrtInference(extractor, loadedModel.session, warmupNorm)
+                        check(warmupProb.isFinite() && warmupProb in 0.0..1.0) {
+                            "Invalid warmup prediction: $warmupProb"
+                        }
+                    }
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Model load interrupted before commit")
+                    }
+                    sessionLock.write {
+                        isModelVerified = true
+                        weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
                     }
                 }
-                sessionLock.write {
-                    isModelVerified = true
-                    weights = LoadedWeights(extractor, loadedModel.session, loadedModel.mappedModelBuffer)
-                }
-            } catch (t: Throwable) {
-                val toClose = loadedModel ?: runCatching { modelFuture.get() }.getOrNull()
-                if (toClose != null) {
-                    runCatching { toClose.session.close() }
-                    toClose.mappedModelBuffer?.limit()
-                }
-                tokenFuture.cancel(false)
-                throw t
-            }
+            )
             val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000L
             lastLoadMs = elapsedMs
             val currentLoad = ++loadCount
             lastAccessMs = clockMs()
             return LoadResult(loadedNow = true, elapsedMs = elapsedMs, loadNumber = currentLoad)
         }
-    }
-
-    private fun <T> awaitFuture(future: Future<T>): T = try {
-        future.get()
-    } catch (e: ExecutionException) {
-        throw (e.cause ?: e)
     }
 
     private fun openMappedOrStreamModel(): Pair<ByteBuffer?, InputStream?> {
@@ -385,7 +379,13 @@ class PhishingDomainClassifier private constructor(
                 mappedBuf.limit()
                 throw t
             }
-            reloadTrace?.markOrtSessionCreated()
+            try {
+                reloadTrace?.markOrtSessionCreated()
+            } catch (t: Throwable) {
+                runCatching { session.close() }
+                mappedBuf.limit()
+                throw t
+            }
             return LoadedModelSession(session, mappedBuf)
         }
         val modelBytes = stream!!.use {
@@ -399,7 +399,12 @@ class PhishingDomainClassifier private constructor(
         }
         reloadTrace?.markModelBytesRead()
         val session = createOrtSessionFromBytes(OrtEnvironment.getEnvironment(), modelBytes)
-        reloadTrace?.markOrtSessionCreated()
+        try {
+            reloadTrace?.markOrtSessionCreated()
+        } catch (t: Throwable) {
+            runCatching { session.close() }
+            throw t
+        }
         return LoadedModelSession(session, null)
     }
 
@@ -902,6 +907,81 @@ class PhishingDomainClassifier private constructor(
         private const val DGA_AUTO_BLOCK_THRESHOLD = 0.99
         private val EXPLICIT_CUE_IDX = intArrayOf(105, 106, 113, 117, 140)
         private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
+
+        private fun closeLoadedModel(model: LoadedModelSession) {
+            runCatching { model.session.close() }
+            // Keep mappedModelBuffer strongly reachable until after OrtSession.close() finishes.
+            model.mappedModelBuffer?.limit()
+        }
+
+        private fun <T> awaitFuture(future: Future<T>): T = try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
+        }
+
+        /**
+         * Runs model session creation and token loading in parallel with deterministic ownership
+         * handoff so any created native session is closed immediately (never leaked and never
+         * blocking an interrupted caller) if initialization is cancelled, interrupted, or fails.
+         */
+        internal fun <M : Any, T> loadParallelWithCleanup(
+            executor: ExecutorService,
+            loadModel: () -> M,
+            loadTokens: () -> T,
+            closeModel: (M) -> Unit,
+            runCaller: (awaitModel: () -> M, awaitTokens: () -> T) -> Unit
+        ) {
+            val cleanupLock = Any()
+            var abandoned = false
+            var completedModel: M? = null
+            var callerAcquiredModel: M? = null
+            var modelFuture: Future<M>? = null
+            var tokenFuture: Future<T>? = null
+            try {
+                modelFuture = executor.submit(Callable {
+                    val model = loadModel()
+                    val closeImmediately = synchronized(cleanupLock) {
+                        if (abandoned) {
+                            true
+                        } else {
+                            completedModel = model
+                            false
+                        }
+                    }
+                    if (closeImmediately) {
+                        closeModel(model)
+                        throw CancellationException("Model load abandoned before handoff")
+                    }
+                    model
+                })
+                tokenFuture = executor.submit(Callable { loadTokens() })
+                val submittedModel = modelFuture
+                val submittedTokens = tokenFuture
+                runCaller(
+                    {
+                        val model = awaitFuture(submittedModel)
+                        callerAcquiredModel = model
+                        model
+                    },
+                    { awaitFuture(submittedTokens) }
+                )
+            } catch (t: Throwable) {
+                val toClose = synchronized(cleanupLock) {
+                    abandoned = true
+                    val held = callerAcquiredModel ?: completedModel
+                    callerAcquiredModel = null
+                    completedModel = null
+                    held
+                }
+                if (toClose != null) {
+                    closeModel(toClose)
+                }
+                modelFuture?.cancel(true)
+                tokenFuture?.cancel(true)
+                throw t
+            }
+        }
 
         private val loadExecutor = ThreadPoolExecutor(
             2,

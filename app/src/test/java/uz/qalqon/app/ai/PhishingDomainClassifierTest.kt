@@ -11,11 +11,22 @@ import uz.qalqon.app.core.HistoryEventPolicy
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
+import java.nio.channels.ClosedByInterruptException
 import java.util.Collections
+import java.util.concurrent.CancellationException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPInputStream
+import java.util.zip.ZipException
 
 class PhishingDomainClassifierTest {
 
@@ -606,5 +617,232 @@ class PhishingDomainClassifierTest {
         } finally {
             lazy.offload()
         }
+    }
+
+    @Test
+    fun interruptedAndCancelledWeightLoadsDoNotBrickAiPhishingStoreAndRecover() {
+        var nowMs = 10_000L
+        val guard = AiPhishingStore.LoadStatusGuard(clockMs = { nowMs })
+        val interruptions = listOf(
+            InterruptedException("workers.shutdownNow() during future.get()"),
+            ExecutionException("wrapped", InterruptedException("nested interrupt")),
+            CancellationException("load cancelled"),
+            ClosedByInterruptException(),
+            InterruptedIOException("stream read interrupted"),
+            IllegalStateException("wrapped interrupt", InterruptedException("root cause"))
+        )
+
+        // Shell init interruptions keep LOADING and restore thread interrupt flag.
+        for (err in interruptions) {
+            Thread.interrupted()
+            try {
+                val action = guard.onFailure("Shell init interrupted", err)
+                assertEquals(AiPhishingStore.FailureAction.ABORT_INTERRUPTED, action)
+                assertTrue("Interrupt flag must be restored for ${err.javaClass.simpleName}", Thread.currentThread().isInterrupted)
+                assertEquals(AiPhishingStore.Status.LOADING, guard.status)
+                assertTrue(guard.canAttempt())
+            } finally {
+                Thread.interrupted()
+            }
+        }
+
+        // Next shell initialization succeeds, and weight-load interruption keeps READY recoverable.
+        guard.onReady()
+        assertEquals(AiPhishingStore.Status.READY, guard.status)
+        try {
+            val action = guard.onFailure("Weight load interrupted", InterruptedException("VPN stop"))
+            assertEquals(AiPhishingStore.FailureAction.ABORT_INTERRUPTED, action)
+            assertTrue(Thread.currentThread().isInterrupted)
+            assertEquals(AiPhishingStore.Status.READY, guard.status)
+            assertTrue(guard.canAttempt())
+        } finally {
+            Thread.interrupted()
+        }
+        // Subsequent attempt after VPN restart succeeds cleanly.
+        guard.onSuccess()
+        assertEquals(AiPhishingStore.Status.READY, guard.status)
+        assertTrue(guard.canAttempt())
+
+        // SocketTimeoutException is NOT treated as thread interruption.
+        assertFalse(AiPhishingStore.isCancellationOrInterruption(SocketTimeoutException("timeout")))
+
+        // Transient IO error retries with bounded exponential backoff and resets on success.
+        val r1 = guard.onFailure("Transient IO", IOException("temporary read error"))
+        assertEquals(AiPhishingStore.FailureAction.RETRY_LATER, r1)
+        assertEquals(AiPhishingStore.Status.READY, guard.status)
+        assertFalse(guard.canAttempt())
+        nowMs += AiPhishingStore.TRANSIENT_RETRY_BASE_MS
+        assertTrue(guard.canAttempt())
+        guard.onSuccess()
+        assertEquals(AiPhishingStore.Status.READY, guard.status)
+
+        // Exhausting transient failures transitions to UNAVAILABLE.
+        assertEquals(AiPhishingStore.FailureAction.RETRY_LATER, guard.onFailure("t1", IOException("e1")))
+        assertEquals(AiPhishingStore.FailureAction.RETRY_LATER, guard.onFailure("t2", IOException("e2")))
+        assertEquals(AiPhishingStore.FailureAction.MARK_UNAVAILABLE, guard.onFailure("t3", IOException("e3")))
+        assertEquals(AiPhishingStore.Status.UNAVAILABLE, guard.status)
+        assertFalse(guard.canAttempt())
+
+        // Missing or corrupted assets immediately mark UNAVAILABLE.
+        for (fatal in listOf(
+            FileNotFoundException("missing model"),
+            SecurityException("Model asset SHA-256 mismatch"),
+            IllegalStateException("Model asset size mismatch"),
+            ZipException("corrupt gzip")
+        )) {
+            val fresh = AiPhishingStore.LoadStatusGuard(clockMs = { nowMs })
+            assertEquals(AiPhishingStore.FailureAction.MARK_UNAVAILABLE, fresh.onFailure("fatal", fatal))
+            assertEquals(AiPhishingStore.Status.UNAVAILABLE, fresh.status)
+            assertFalse(fresh.canAttempt())
+        }
+    }
+
+    @Test
+    fun parallelModelLoadClosesSessionDeterministicallyWhenInterruptedOrFailed() {
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            // Case A: Caller interrupted while model session is still being created;
+            // caller exits immediately without blocking and late session is closed once.
+            val modelStarted = CountDownLatch(1)
+            val allowModelFinish = CountDownLatch(1)
+            val modelClosed = CountDownLatch(1)
+            val modelSawInterrupt = AtomicBoolean(false)
+            val closedCountA = AtomicInteger(0)
+            val lateSession = Any()
+
+            var caughtA: Throwable? = null
+            val callerA = Thread {
+                try {
+                    PhishingDomainClassifier.loadParallelWithCleanup(
+                        executor = executor,
+                        loadModel = {
+                            modelStarted.countDown()
+                            // Simulate native createSession() completing despite Java thread interruption.
+                            val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                            while (true) {
+                                val remainingNs = deadlineNs - System.nanoTime()
+                                if (remainingNs <= 0L) break
+                                try {
+                                    if (allowModelFinish.await(remainingNs, TimeUnit.NANOSECONDS)) break
+                                } catch (_: InterruptedException) {
+                                    modelSawInterrupt.set(true)
+                                }
+                            }
+                            lateSession
+                        },
+                        loadTokens = {
+                            CountDownLatch(1).await(5, TimeUnit.SECONDS)
+                            "tokens"
+                        },
+                        closeModel = {
+                            closedCountA.incrementAndGet()
+                            modelClosed.countDown()
+                        },
+                        runCaller = { awaitModel, awaitTokens ->
+                            awaitTokens()
+                            awaitModel()
+                        }
+                    )
+                } catch (t: Throwable) {
+                    caughtA = t
+                }
+            }
+            callerA.start()
+            assertTrue(modelStarted.await(5, TimeUnit.SECONDS))
+            callerA.interrupt()
+            callerA.join(2_000)
+            assertFalse("Interrupted caller must not block waiting for in-flight model load", callerA.isAlive)
+            assertTrue("Expected InterruptedException, got $caughtA", caughtA is InterruptedException)
+
+            allowModelFinish.countDown()
+            assertTrue("Late-created session must be closed deterministically", modelClosed.await(5, TimeUnit.SECONDS))
+            assertTrue("modelFuture.cancel(true) should interrupt worker thread", modelSawInterrupt.get())
+            assertEquals(1, closedCountA.get())
+
+            // Case B: Model finishes before caller throws; session is closed exactly once.
+            val modelReadyB = CountDownLatch(1)
+            val modelClosedB = CountDownLatch(1)
+            val closedCountB = AtomicInteger(0)
+            var caughtB: Throwable? = null
+            try {
+                PhishingDomainClassifier.loadParallelWithCleanup(
+                    executor = executor,
+                    loadModel = {
+                        Any().also { modelReadyB.countDown() }
+                    },
+                    loadTokens = { "tokens" },
+                    closeModel = {
+                        closedCountB.incrementAndGet()
+                        modelClosedB.countDown()
+                    },
+                    runCaller = { _, _ ->
+                        assertTrue(modelReadyB.await(5, TimeUnit.SECONDS))
+                        throw InterruptedException("interrupted before awaitModel")
+                    }
+                )
+            } catch (t: Throwable) {
+                caughtB = t
+            }
+            assertTrue(caughtB is InterruptedException)
+            assertTrue("Session must be closed deterministically", modelClosedB.await(5, TimeUnit.SECONDS))
+            assertEquals(1, closedCountB.get())
+
+            // Case C: Normal completion does not close the handed-off session.
+            val closedCountC = AtomicInteger(0)
+            val completedC = AtomicBoolean(false)
+            PhishingDomainClassifier.loadParallelWithCleanup(
+                executor = executor,
+                loadModel = { Any() },
+                loadTokens = { "tokens" },
+                closeModel = { closedCountC.incrementAndGet() },
+                runCaller = { awaitModel, awaitTokens ->
+                    assertNotNull(awaitTokens())
+                    assertNotNull(awaitModel())
+                    completedC.set(true)
+                }
+            )
+            assertTrue(completedC.get())
+            assertEquals(0, closedCountC.get())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun backslashAtAndIdnaDotsNormalizeToActualPhishingHost() {
+        val backslashAt = BrandAndLureAnalyzer.normalizeDomain("https://evil-phish.top\\@payme.uz")
+        assertTrue(backslashAt.isValid)
+        assertEquals("evil-phish.top", backslashAt.asciiFqdn)
+
+        val userInfoAndBackslash = BrandAndLureAnalyzer.normalizeDomain("https://user:pass@evil-phish.top\\@payme.uz/login")
+        assertTrue(userInfoAndBackslash.isValid)
+        assertEquals("evil-phish.top", userInfoAndBackslash.asciiFqdn)
+
+        val assessedBackslash = classifier.assess("https://evil-phish.top\\@payme.uz", SensitivityProfile.BALANCED)
+        assertNotNull(assessedBackslash)
+        assertEquals("evil-phish.top", assessedBackslash!!.normalizedDomain)
+        assertFalse(assessedBackslash.isOfficialBrand)
+
+        // IDNA full-stop equivalents U+3002, U+FF0E, U+FF61 normalize to ASCII '.'
+        val ideographicDot = classifier.assess("payme-uz-verify\u3002top", SensitivityProfile.BALANCED)
+        assertNotNull(ideographicDot)
+        assertEquals("payme-uz-verify.top", ideographicDot!!.normalizedDomain)
+        assertEquals(RiskVerdict.PHISHING, ideographicDot.verdict)
+
+        val fullwidthDot = BrandAndLureAnalyzer.normalizeDomain("https://evil-phish\uFF0Etop/login")
+        assertTrue(fullwidthDot.isValid)
+        assertEquals("evil-phish.top", fullwidthDot.asciiFqdn)
+
+        val halfwidthDot = BrandAndLureAnalyzer.normalizeDomain("https://evil-phish\uFF61top\uFF61")
+        assertTrue(halfwidthDot.isValid)
+        assertEquals("evil-phish.top", halfwidthDot.asciiFqdn)
+
+        val combined = BrandAndLureAnalyzer.normalizeDomain("https://evil-phish\u3002top\\@payme.uz")
+        assertTrue(combined.isValid)
+        assertEquals("evil-phish.top", combined.asciiFqdn)
+
+        // Double IDNA dots and IDNA-dot IPv4 literals are still rejected.
+        assertFalse(BrandAndLureAnalyzer.normalizeDomain("evil\u3002\u3002top").isValid)
+        assertFalse(BrandAndLureAnalyzer.normalizeDomain("192\u3002168\u30021\u30021").isValid)
     }
 }

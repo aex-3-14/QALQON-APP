@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.8be (2026-12-19) — Beta-Experimental
+
+- **InstallGuard & Browser URL Shield Hardening (`InstallerScreenPolicy`, `InstallGuardService`, `BrowserUrlPolicy`, `SystemInstallerPolicy`):**
+  - Removed text-based Google Play Protect matching (`playProtectPhrases` / `playProtectOverrideButtons`) and added `alerttitle`, `install_confirm_question`, `install_confirm_question_update`, `install_confirm_question_update_system`, and `install_confirm_title` to `untrustedAppLabelViewIds` so APKs labeled `"Play Protect"` or `"Install anyway"` cannot spoof Play Protect.
+  - Added `InstallGuardService.resolveWindowSource()` fallback to inspect `event.source` (and its window root) when `rootInActiveWindow` belongs to a non-installer, non-Play-Protect package (1x1 overlay / split-screen bypass).
+  - Added WebView/GeckoView and password-ancestor rejection (`BrowserUrlPolicy.isInsideWebOrPasswordHierarchy`) in `observeUrlBar().probeId()` (fail-closed on depth limit or traversal error) to prevent DOM `url_bar` spoofing.
+  - Updated `LeaveSuppressor` with a `5 s` monotonic TTL and changed `resetBrowserGuardState()` default to `clearDismissedHosts = true` so returning to or reopening a dismissed phishing tab warns again instead of suppressing permanently.
+  - Added `com.oplus.appdetail` and `com.coloros.appdetail` (legacy compatibility) to `SystemInstallerPolicy.knownSystemInstallerPackages`, removed unconfirmed `com.vivo.appinstaller` and `com.huawei.appinstaller` from `SystemInstallerPolicy` and `OfficialAppStores`, and extracted `InstallGuardService.collectNodeTree()` to always skip `node.isPassword == true` nodes and keep untrusted labels out of `systemOut`, `buttons`, and `buttonViewIds`.
+- **AI Shield Recovery, Native ONNX Cleanup & URL Parsing (`AiPhishingStore`, `Quad9VpnService`, `PhishingDomainClassifier`, `BrandAndLureAnalyzer`):**
+  - Prevented `InterruptedException`, `CancellationException`, `ClosedByInterruptException`, and non-socket `InterruptedIOException` from permanently marking `AiPhishingStore` as `Status.UNAVAILABLE` via `LoadStatusGuard` (restores interrupt flag, leaves store recoverable, reserves `UNAVAILABLE` for unrecoverable missing/corrupt assets or exhausted bounded transient retries).
+  - Added `PhishingDomainClassifier.loadParallelWithCleanup()` for deterministic `OrtSession` cleanup when parallel initialization is cancelled, interrupted, or fails, and bumped `offloadEpoch` before `workers.shutdownNow()` in `Quad9VpnService.shutdownTunnel()`.
+  - Added backslash (`\`) splitting to `BrandAndLureAnalyzer.HOST_SPLIT_RE` (preventing `https://evil-phish.top\@payme.uz` confusion) and normalized IDNA dots (`\u3002`, `\uFF0E`, `\uFF61`) to ASCII `'.'`.
+- **VPN Layer Security & Reliability (`vpn-engine/engine.go`, `app/libs/relay.aar`, `BrowserFlowPolicy`, `ResolverBypassRoutes`, `AdvancedTunnel`, `Quad9VpnService`):**
+  - Added `CloseDestination(dst []byte)` in `vpn-engine/engine.go` (leaf-locked flow tracking, in-flight dial cancellation, immediate TCP RST via `ep.Abort()`, and `closeSeq` re-check against concurrent `AllowFlow`), wired `BrowserFlowPolicy.revokeDomain()` and `AdvancedTunnel.revokeDomain()` through `DomainSessionPolicy.registerDnsCacheEvictor()` on `"Leave site"`, and rebuilt `app/libs/relay.aar` (`arm64-v8a` and `armeabi-v7a`).
+  - Fixed `Process.INVALID_UID` (`-1`) fail-open bypass in `AdvancedTunnel` via `BrowserFlowPolicy.allowsForUid()` / `allowsUnattributed()`, blocking ports `53`/`853`, known fallback/DoH resolvers, `ResolverBypassRoutes` addresses, and recently revoked IPs.
+  - Returned a DNS `SERVFAIL` packet (`Quad9VpnService.buildBusyServfailPacket`) instead of silently dropping queries when `Quad9TlsPool.acquire()` times out.
+
 ## 1.0.7be (2026-12-19) — Beta-Experimental
 
 - **FUSION-5.3 Offline AI Upgrade (`Fusion53Policy`, `PhishingDomainClassifier`, `AiPhishingStore`, `Fusion53ParityTest`):** Upgraded the bundled offline phishing model reference to **FUSION-5.3** (`fusion5_3_compact_int8.ort`, `infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`), switched `AiPhishingStore` to `lazyLoad = true` with cached read-only `MappedByteBuffer` asset handles, added bounded 2-workspace zero-copy direct `OnnxTensor` pooling in `PhishingDomainClassifier` and sparse resets in `DomainFeatureExtractor`/`Fusion2Encoders`, and replaced `Fusion3ParityTest` with `Fusion53ParityTest`.

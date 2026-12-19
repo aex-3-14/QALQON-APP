@@ -159,4 +159,36 @@ class SystemInstallerPolicyTest {
                 SystemInstallerPolicy.isVerifiedSystemInstaller(identity, setOf(googleCert)))
         }
     }
+
+    @Test
+    fun oemAppDetailSideloadersAreRecognizedWhenVerified() {
+        val oemSideloaders = listOf(
+            "com.oplus.appdetail",
+            "com.coloros.appdetail"
+        )
+        for (pkg in oemSideloaders) {
+            assertTrue("$pkg must be in knownSystemInstallerPackages",
+                pkg in SystemInstallerPolicy.knownSystemInstallerPackages)
+
+            val genuine = SystemInstallerPolicy.PackageIdentity(
+                packageName = pkg,
+                isSystemApp = true,
+                hasInstallPackagesPermission = true,
+                signedWithPlatformKey = false,
+                signingCertSha256 = setOf(samsungCert),
+                handlesSystemInstallIntent = false
+            )
+            assertTrue("Verified system OEM sideloader $pkg should be trusted",
+                SystemInstallerPolicy.isVerifiedSystemInstaller(genuine, setOf(samsungCert)))
+
+            val spoofedUserApp = genuine.copy(isSystemApp = false, signingCertSha256 = setOf(attackerCert))
+            assertFalse("User-installed impostor for $pkg must be rejected",
+                SystemInstallerPolicy.isVerifiedSystemInstaller(spoofedUserApp, setOf(samsungCert)))
+        }
+
+        for (unconfirmed in listOf("com.vivo.appinstaller", "com.huawei.appinstaller")) {
+            assertFalse("$unconfirmed must not be in knownSystemInstallerPackages",
+                unconfirmed in SystemInstallerPolicy.knownSystemInstallerPackages)
+        }
+    }
 }

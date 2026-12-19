@@ -20,8 +20,8 @@ android {
         applicationId = "uz.qalqon.security"
         minSdk = 26
         targetSdk = 36
-        versionCode = 107
-        versionName = "1.0.7be"
+        versionCode = 108
+        versionName = "1.0.8be"
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }

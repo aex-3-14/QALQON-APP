@@ -126,6 +126,67 @@ internal object BrowserUrlPolicy {
     fun usesComposeToolbar(packageName: String, verifiedBrowser: Boolean = false): Boolean =
         packageName in mozillaBrowsers || (verifiedBrowser && packageName !in URL_BAR_VIEW_IDS)
 
+    internal const val MAX_URL_BAR_ANCESTOR_DEPTH = 64
+
+    fun isWebContentClass(className: String?): Boolean {
+        if (className.isNullOrEmpty()) return false
+        return className.contains("WebView", ignoreCase = true) ||
+            className.contains("GeckoView", ignoreCase = true)
+    }
+
+    /**
+     * Rejects any candidate URL bar node that is a password field, a WebView/GeckoView
+     * node, or nested beneath one. Fails closed if ancestor traversal exceeds [maxDepth]
+     * or throws. Always recycles every obtained ancestor node and never recycles [node].
+     */
+    fun <T> isInsideWebOrPasswordHierarchy(
+        node: T,
+        classNameOf: (T) -> String?,
+        isPasswordOf: (T) -> Boolean,
+        parentOf: (T) -> T?,
+        recycle: (T) -> Unit,
+        maxDepth: Int = MAX_URL_BAR_ANCESTOR_DEPTH
+    ): Boolean {
+        val selfRejected = try {
+            isPasswordOf(node) || isWebContentClass(classNameOf(node))
+        } catch (_: Throwable) {
+            true
+        }
+        if (selfRejected) return true
+        var depth = 0
+        var current = try {
+            parentOf(node)
+        } catch (_: Throwable) {
+            return true
+        } ?: return false
+        while (true) {
+            var failed = false
+            val rejected: Boolean
+            val next: T?
+            try {
+                rejected = try {
+                    depth >= maxDepth ||
+                        isPasswordOf(current) ||
+                        isWebContentClass(classNameOf(current))
+                } catch (_: Throwable) {
+                    true
+                }
+                next = if (rejected) null else try {
+                    parentOf(current)
+                } catch (_: Throwable) {
+                    failed = true
+                    null
+                }
+            } finally {
+                recycle(current)
+            }
+            if (rejected || failed) return true
+            if (next == null) return false
+            current = next
+            depth++
+        }
+    }
+
     fun isComposeUrlTag(id: String?): Boolean = id in composeUrlTags
 
     /**
@@ -437,9 +498,18 @@ internal object BrowserUrlPolicy {
         browsers: Set<String> = BrowserPackages.supported
     ): Boolean = activePkg.isNotEmpty() && activePkg != selfPkg && activePkg !in browsers
 
-    internal class LeaveSuppressor {
+    internal class LeaveSuppressor(
+        private val ttlMs: Long = DEFAULT_SUPPRESS_TTL_MS,
+        private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+    ) {
+        companion object {
+            const val DEFAULT_SUPPRESS_TTL_MS = 5_000L
+        }
+
+        private data class Entry(val host: String, val recordedAtMs: Long)
+
         private val lock = Any()
-        private val dismissedHostByPackage: MutableMap<String, String> = HashMap()
+        private val dismissedHostByPackage: MutableMap<String, Entry> = HashMap()
 
         private fun normalizePackage(raw: String?): String =
             raw?.trim().orEmpty()
@@ -462,20 +532,42 @@ internal object BrowserUrlPolicy {
             return aBare.isNotEmpty() && aBare == bBare
         }
 
+        private fun activeHostLocked(pkg: String, nowMs: Long = clockMs()): String? {
+            val entry = dismissedHostByPackage[pkg] ?: return null
+            if (nowMs - entry.recordedAtMs !in 0L until ttlMs) {
+                dismissedHostByPackage.remove(pkg)
+                return null
+            }
+            return entry.host
+        }
+
         fun recordLeave(packageName: String, domain: String) {
             val pkg = normalizePackage(packageName)
             val host = normalizeHost(domain)
             if (pkg.isEmpty() || host.isEmpty()) return
             synchronized(lock) {
-                dismissedHostByPackage[pkg] = host
+                dismissedHostByPackage[pkg] = Entry(host, clockMs())
             }
+        }
+
+        fun hasAny(): Boolean = synchronized(lock) {
+            if (dismissedHostByPackage.isEmpty()) return@synchronized false
+            val nowMs = clockMs()
+            val iter = dismissedHostByPackage.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next().value
+                if (nowMs - entry.recordedAtMs !in 0L until ttlMs) {
+                    iter.remove()
+                }
+            }
+            dismissedHostByPackage.isNotEmpty()
         }
 
         fun isSuppressed(packageName: String?, domain: String?): Boolean {
             val pkg = normalizePackage(packageName)
             val host = normalizeHost(domain)
             if (pkg.isEmpty() || host.isEmpty()) return false
-            val dismissed = synchronized(lock) { dismissedHostByPackage[pkg] } ?: return false
+            val dismissed = synchronized(lock) { activeHostLocked(pkg) } ?: return false
             return matchesHost(host, dismissed)
         }
 
@@ -485,7 +577,7 @@ internal object BrowserUrlPolicy {
             return synchronized(lock) {
                 when (observation) {
                     is UrlBarObservation.Host -> {
-                        val dismissed = dismissedHostByPackage[pkg] ?: return@synchronized false
+                        val dismissed = activeHostLocked(pkg) ?: return@synchronized false
                         if (matchesHost(normalizeHost(observation.extracted.asciiHost), dismissed)) {
                             true
                         } else {

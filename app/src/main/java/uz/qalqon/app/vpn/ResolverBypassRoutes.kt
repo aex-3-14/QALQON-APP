@@ -82,6 +82,15 @@ internal object ResolverBypassRoutes {
         return false
     }
 
+    fun isBlockedAddress(address: InetAddress): Boolean {
+        val raw = address.address
+        return when (raw.size) {
+            4 -> matchesAny(raw, 0, ip4, 4)
+            16 -> matchesAny(raw, 0, ip6, 16)
+            else -> false
+        }
+    }
+
     fun isBlockedDestination(packet: ByteArray, length: Int): Boolean {
         if (length < 20 || length > packet.size) return false
         return when ((packet[0].toInt() ushr 4) and 15) {

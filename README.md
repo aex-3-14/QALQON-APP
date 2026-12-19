@@ -1,4 +1,4 @@
-# QALQON (`uz.qalqon.security`, v1.0.7be Beta-Experimental)
+# QALQON (`uz.qalqon.security`, v1.0.8be Beta-Experimental)
 
 > **Public Beta — Source-Code-Only Transparency Release (Not Buildable Out of the Box)**
 >
@@ -69,7 +69,7 @@ Select **Regular** or **Advanced** under **Web protection** on the Home screen o
 
 Browser caches may outlive the address cache. Pages may fail after a restart or network change. Shared IPs and unrecognized flows can still permit connections. The relay does not decrypt HTTPS. Advanced requires a selected supported browser. A relay initialization or I/O failure triggers a return to Regular if possible.
 
-- **Building the relay** — The repository includes `app/libs/relay.aar` for `arm64-v8a` and `armeabi-v7a`. Gradle uses this file directly. To regenerate it (including the `1.0.7be` buffer-pooling and memory-limit updates in `vpn-engine/engine.go`), run `sh vpn-engine/build-android.sh` with Go 1.26.4+, JDK 21, `ANDROID_HOME` set to SDK 36 and `ANDROID_NDK_HOME` set to NDK r27d. The script runs `go test ./...` first. Use Gradle 8.13 with Android SDK 36 and Build Tools 35.0.0 to run `gradle :app:assembleDebug` or `gradle :app:testDebugUnitTest --tests 'uz.qalqon.app.vpn.*'`.
+- **Building the relay** — The repository includes `app/libs/relay.aar` for `arm64-v8a` and `armeabi-v7a`. Gradle uses this file directly. To regenerate it (including the `1.0.7be` buffer-pooling and memory-limit updates and `1.0.8be` `CloseDestination` flow-teardown support in `vpn-engine/engine.go`), run `sh vpn-engine/build-android.sh` with Go 1.26.4+, JDK 21, `ANDROID_HOME` set to SDK 36 and `ANDROID_NDK_HOME` set to NDK r27d. The script runs `go test ./...` first. Use Gradle 8.13 with Android SDK 36 and Build Tools 35.0.0 to run `gradle :app:assembleDebug` or `gradle :app:testDebugUnitTest --tests 'uz.qalqon.app.vpn.*'`.
 - **Always-On VPN & Bounded Retry (`AndroidManifest.xml`, `VpnRetryPolicy.kt`):** `Quad9VpnService` declares `SUPPORTS_ALWAYS_ON = true` so Android can bring up protection automatically after boot when Always-on VPN is enabled in system settings. Temporary offline/unreachable preflight failures use bounded retry backoff and wake up cleanly on connectivity changes rather than looping indefinitely.
 
 - **Regular mode host routes:** Binds `10.88.0.2/32` (DNS `10.88.0.1/32`) and `fd88::2/128` (DNS `fd88::1/128`) without installing a default route (`0.0.0.0/0` or `::/0`). Applies `addAllowedApplication` only to installed supported browsers (`BrowserPackages`, 21), messengers (`MessengerPackages`, 27), and optional `AppAllowlistUpdater` entries (minus self and user exclusions).

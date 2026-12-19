@@ -80,24 +80,6 @@ internal object InstallerScreenPolicy {
         "play_protect", "playprotect", "verify_apps", "verifyapps",
         "harmful_app", "unsafe_app", "install_anyway", "verifier_warning"
     )
-    private val playProtectPhrases = listOf(
-        "play protect", "blocked by play protect", "harmful app blocked", "unsafe app blocked",
-        "send app for scanning", "doesn't recognize this app's developer", "unrecognized app",
-        "play защита", "play защитой", "play защиты", "заблокировано google play", "заблокировано play",
-        "вредоносное приложение заблокировано", "небезопасное приложение заблокировано",
-        "отправить приложение на проверку", "не распознает разработчика",
-        "play himoya", "play protect tomonidan bloklandi", "zararli ilova bloklandi",
-        "xavfli ilova bloklandi", "ilovani tekshirish uchun yuborish",
-        "ishlab chiquvchisini tanimadi", "ishlab chiquvchini tanimadi",
-        "play ҳимоя", "play protect томонидан блокланди", "зарарли илова блокланди",
-        "хавфли илова блокланди", "иловани текшириш учун юбориш",
-        "ишлаб чиқувчисини танимади", "ишлаб чиқувчини танимади"
-    )
-    private val playProtectOverrideButtons = listOf(
-        "install anyway", "все равно установить", "установить все равно",
-        "baribir o'rnatish", "барибир ўрнатиш"
-    )
-
     private val actionButtonViewIds = setOf(
         "button1", "button2", "button3",
         "ok_button", "cancel_button", "positive_button", "negative_button", "neutral_button",
@@ -134,7 +116,12 @@ internal object InstallerScreenPolicy {
         "permission_allow_one_time_button", "permission_deny_button",
         "permission_deny_and_dont_ask_again_button", "permission_message", "grant_dialog"
     )
-    private val untrustedAppLabelViewIds = setOf("app_name", "app_label", "apk_name")
+    private val untrustedAppLabelViewIds = setOf(
+        "app_name", "app_label", "apk_name",
+        "alerttitle", "install_confirm_question",
+        "install_confirm_question_update", "install_confirm_question_update_system",
+        "install_confirm_title"
+    )
 
     internal fun normalizeText(raw: String): String {
         if (raw.isEmpty()) return ""
@@ -251,14 +238,10 @@ internal object InstallerScreenPolicy {
             containsWholeWord(normBtn, "o'chir") ||
             containsWholeWord(normBtn, "ўчир")
 
-    private fun isPlayProtectText(normSystemText: String, normButtons: List<String>): Boolean =
-        playProtectPhrases.any { it in normSystemText } ||
-            normButtons.any { btn -> playProtectOverrideButtons.any { it in btn } } ||
-            playProtectOverrideButtons.any { it in normSystemText }
-
     /**
      * Structured screen classifier separating clickable action buttons and view IDs from untrusted dialog body text.
-     * Play Protect warnings are never blocked or obscured; uninstall and permission prompts are ignored.
+     * Play Protect warnings are detected strictly via trusted package, window class, or system-controlled view IDs
+     * so malicious APK labels cannot spoof them. Uninstall and permission prompts are ignored.
      */
     fun assessScreen(
         allVisibleText: String,
@@ -276,8 +259,7 @@ internal object InstallerScreenPolicy {
         if (isPlayProtectPackage(windowPackage) ||
             isPlayProtectClass(activityClass) ||
             viewIds.any(::isPlayProtectViewId) ||
-            buttonViewIds.any(::isPlayProtectViewId) ||
-            isPlayProtectText(normSystemText, normButtons)
+            buttonViewIds.any(::isPlayProtectViewId)
         ) {
             return Assessment(shouldBlock = false, systemWarning = true, playProtectWarning = true)
         }
@@ -318,7 +300,7 @@ internal object InstallerScreenPolicy {
 
     fun assess(visibleText: String, strict: Boolean, activityClass: String = ""): Assessment {
         val normText = normalizeText(visibleText)
-        if (isPlayProtectClass(activityClass) || isPlayProtectText(normText, emptyList())) {
+        if (isPlayProtectClass(activityClass)) {
             return Assessment(shouldBlock = false, systemWarning = true, playProtectWarning = true)
         }
         if (isUninstallScreen(activityClass) || isPermissionDialog(activityClass)) return Assessment(false, false)
