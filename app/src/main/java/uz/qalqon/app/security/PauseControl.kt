@@ -42,8 +42,8 @@ object PauseControl {
             c.stopService(Intent(c, Quad9VpnService::class.java))
         }
         val work = WorkManager.getInstance(c.applicationContext)
-        work.cancelUniqueWork(ManualScanWorker.UNIQUE)
-        work.cancelUniqueWork(PostInstallScanWorker.UNIQUE)
+        work.cancelUniqueWork("qalqon_manual_device_scan")
+        work.cancelUniqueWork("qalqon_post_install_scan_queue")
         work.cancelUniqueWork("qalqon_app_scan_12h")
         work.cancelUniqueWork("qalqon_app_scan_once")
         work.cancelUniqueWork(ThreatUpdater.LEGACY_WEEKLY_SYNC_WORK)
@@ -58,13 +58,13 @@ object PauseControl {
         Notifier.show(c,
             LocalText.of(c, "QALQON vaqtincha to‘xtadi", "QALQON вақтинча тўхтади",
                 "QALQON на паузе", "QALQON paused"),
-            LocalText.of(c, "Tekshiruv, sayt va o‘rnatish himoyasi $minutes daqiqaga to‘xtadi.",
-                "Текширув, сайт ва ўрнатиш ҳимояси $minutes дақиқага тўхтади.",
-                "Все виды защиты приостановлены на $minutes мин.",
-                "Scanning, website filtering and installation guard paused for $minutes minutes."),
+            LocalText.of(c, "Sayt va brauzer himoyasi $minutes daqiqaga to‘xtadi.",
+                "Сайт ва браузер ҳимояси $minutes дақиқага тўхтади.",
+                "Защита сайтов и браузера приостановлена на $minutes мин.",
+                "Website and browser phishing protection paused for $minutes minutes."),
             Notifier.PAUSED_ID, ongoing = true)
-        History.append(c, "Scanning and website protection", "PAUSED", "Paused for $minutes minutes")
-        Notifier.updateStatus(c)
+        History.append(c, "Website protection", "PAUSED", "Paused for $minutes minutes")
+        ProtectionStatus.stateChanged(c)
     }
 
     fun schedule(c: Context, until: Long = Prefs.pauseUntil(c)) {
@@ -86,10 +86,6 @@ object PauseControl {
         c.getSystemService(AlarmManager::class.java).cancel(alarmIntent(c))
         Notifier.cancel(c, Notifier.PAUSED_ID)
         if (wasPaused) {
-            BackgroundScanJob.schedule(c)
-            if (PostInstallQueue.isNotEmpty(c) && Prefs.accepted(c) && Prefs.isOnboarded(c) && Prefs.backgroundScan(c)) {
-                PostInstallScanWorker.enqueue(c)
-            }
             ThreatUpdater.schedule(c)
             if (p(c).getBoolean("restore_vpn", false) && Prefs.vpnAllowed(c)) {
                 // Only restore an already-authorized VPN. Android may deny background
@@ -121,10 +117,10 @@ object PauseControl {
                         Notifier.THREAT_ID)
                 }
             }
-            History.append(c, "Scanning and website protection", "RESUMED", "Temporary pause ended")
+            History.append(c, "Website protection", "RESUMED", "Temporary pause ended")
         }
         p(c).edit().remove("restore_vpn").apply()
-        Notifier.updateStatus(c)
+        ProtectionStatus.stateChanged(c)
     }
 
     fun resumeIfExpired(c: Context) {
@@ -160,11 +156,6 @@ class BootReceiver : BroadcastReceiver() {
                 Notifier.PAUSED_ID, true)
         } else {
             PauseControl.resumeIfExpired(context)
-            BackgroundScanJob.schedule(context)
-            if (Prefs.accepted(context) && Prefs.isOnboarded(context) &&
-                !Prefs.isPaused(context) && Prefs.backgroundScan(context)) {
-                PostInstallScanWorker.enqueue(context, bootReconcile = true)
-            }
             ThreatUpdater.schedule(context)
             if (Prefs.accepted(context) && Prefs.vpnAllowed(context) && !Prefs.isPaused(context)) {
                 try {

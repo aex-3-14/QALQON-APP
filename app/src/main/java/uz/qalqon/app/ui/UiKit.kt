@@ -172,50 +172,6 @@ object UiKit {
             isAppearanceLightNavigationBars = light
         }
     }
-    /** Lightweight native radial scanner, inspired by the supplied HTML's scan dial.
-     * Only invalidates a single View on progress changes; no endless animation loop.
-     */
-    class ProgressRing(private val a: Activity) : View(a) {
-        var progress: Float = 0f
-            set(value) {
-                val clamped = value.coerceIn(0f, 1f)
-                if (clamped == field) return
-                field = clamped
-                invalidate()
-            }
-        private val ringStrokeInset = dp(a, 20).toFloat()
-        private val rect = RectF()
-        private var lastPct = -1
-        private var lastLabel = "0%"
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = dp(a, 11).toFloat()
-            strokeCap = Paint.Cap.ROUND
-        }
-        private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 43f * a.resources.displayMetrics.scaledDensity
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            textAlign = Paint.Align.CENTER
-        }
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val current = palette(a)
-            val radius = minOf(width, height) / 2f - ringStrokeInset
-            val x = width / 2f; val y = height / 2f
-            paint.color = current.tint
-            canvas.drawCircle(x, y, radius, paint)
-            paint.color = if (progress >= 1f) current.green else current.blue
-            rect.set(x - radius, y - radius, x + radius, y + radius)
-            canvas.drawArc(rect, -90f, progress * 360f, false, paint)
-            labelPaint.color = current.text
-            val pct = if (progress >= 1f) 100 else (progress * 100).toInt()
-            if (pct != lastPct) {
-                lastPct = pct
-                lastLabel = if (pct >= 100) "✓" else "$pct%"
-            }
-            canvas.drawText(lastLabel, x, y - (labelPaint.ascent() + labelPaint.descent()) / 2f, labelPaint)
-        }
-    }
     /** Custom vector icon keeps shield and status badge centered in its square on every density. */
     private object IconGeometry {
         val shield = Path().apply {

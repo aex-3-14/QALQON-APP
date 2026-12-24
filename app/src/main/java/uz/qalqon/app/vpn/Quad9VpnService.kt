@@ -1840,9 +1840,6 @@ class Quad9VpnService : VpnService() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         uz.qalqon.app.ui.AppIcons.onTrimMemory(level)
-        if (uz.qalqon.app.updates.ThreatStore.onTrimMemory(level)) {
-            DebugLog.info(this, "ThreatDB", "Unloaded offline indexes (trim_memory_$level)")
-        }
         AiPhishingStore.onTrimMemory(this, level, vpnActive = alive)
     }
     @Synchronized override fun onDestroy() {

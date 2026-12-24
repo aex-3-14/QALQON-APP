@@ -14,7 +14,6 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadFactory
@@ -260,17 +259,4 @@ internal object AppIcons {
 
     fun installed(a: Activity, pkg: String, modified: Long = 0L): View =
         iconView(a, "i:$pkg:$modified") { context -> context.packageManager.getApplicationIcon(pkg) }
-
-    fun archive(a: Activity, path: String, size: Long = 0L, modified: Long = 0L): View {
-        return iconView(a, "a:$path:$size:$modified", negativeCacheable = true) { context ->
-            val file = File(path)
-            if (!file.isFile) return@iconView null
-            @Suppress("DEPRECATION")
-            val info = context.packageManager.getPackageArchiveInfo(path, 0) ?: return@iconView null
-            val application = info.applicationInfo ?: return@iconView null
-            application.sourceDir = path
-            application.publicSourceDir = path
-            application.loadIcon(context.packageManager)
-        }
-    }
 }

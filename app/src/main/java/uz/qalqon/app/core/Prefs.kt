@@ -10,12 +10,11 @@ object Prefs {
     private fun p(c: Context) = c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     fun accepted(c: Context) = p(c).getBoolean("accepted", false) && p(c).getInt("legal_version", 0) >= 5
     fun accept(c: Context) = p(c).edit().putBoolean("accepted", true).putInt("legal_version", 5).apply()
-    fun enabled(c: Context) = p(c).getBoolean("enabled", true)
-    fun setEnabled(c: Context, yes: Boolean) = p(c).edit().putBoolean("enabled", yes).apply()
-    fun strict(c: Context) = p(c).getBoolean("strict", true)
+    internal fun readBrowserGuard(prefs: SharedPreferences) = prefs.getBoolean("browser_guard", true)
+    fun browserGuard(c: Context) = readBrowserGuard(p(c))
+    fun setBrowserGuard(c: Context, yes: Boolean) = p(c).edit().putBoolean("browser_guard", yes).apply()
     fun pauseUntil(c: Context) = p(c).getLong("pause_until", 0)
     fun setPauseUntil(c: Context, until: Long) = p(c).edit().putLong("pause_until", until).apply()
-    fun effective(c: Context) = accepted(c) && enabled(c) && System.currentTimeMillis() >= pauseUntil(c)
     fun language(c: Context) = p(c).getString("language", "uz") ?: "uz"
     fun setLanguage(c: Context, lang: String) = p(c).edit().putString("language", lang).apply()
     fun appearance(c: Context) = p(c).getString("appearance", "system") ?: "system"
@@ -27,11 +26,6 @@ object Prefs {
         .putBoolean("vpn_allowed", yes)
         .also { if (yes) it.putBoolean("vpn_ever_enabled", true) }.apply()
     fun vpnWasEnabled(c: Context) = p(c).getBoolean("vpn_ever_enabled", false)
-    /** Oversized downloaded archives (>150 MB) are labelled Not scanned unless explicitly enabled. */
-    fun scanLargeFiles(c: Context) = p(c).getBoolean("scan_large_files", false)
-    fun setScanLargeFiles(c: Context, yes: Boolean) = p(c).edit().putBoolean("scan_large_files", yes).apply()
-    fun backgroundScan(c: Context) = p(c).getBoolean("background_scan", true)
-    fun setBackgroundScan(c: Context, yes: Boolean) = p(c).edit().putBoolean("background_scan", yes).apply()
     internal fun readBrowserAllowlist(prefs: SharedPreferences) = prefs.getBoolean("browser_allowlist", false)
     fun browserAllowlist(c: Context) = readBrowserAllowlist(p(c))
     fun setBrowserAllowlist(c: Context, enabled: Boolean) = p(c).edit().putBoolean("browser_allowlist", enabled).apply()

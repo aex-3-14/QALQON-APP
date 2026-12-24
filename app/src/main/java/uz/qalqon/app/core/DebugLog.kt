@@ -10,7 +10,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** Rotating diagnostic trail stored in app-private storage.
- * Never write full DNS traffic, message contents, credentials or APK bytes here.
+ * Never write full DNS traffic, message contents, or credentials here.
  * Release builds do not record denied domain names on disk, disable logcat debug
  * output, and expose no diagnostic log viewer or export.
  */
@@ -59,7 +59,7 @@ object DebugLog {
     }
 
     private fun write(context: Context, level: String, area: String, message: String, cause: Throwable?) {
-        // Even a logging failure must never interrupt VPN traffic, UI frames, or scanning.
+        // Even a logging failure must never interrupt VPN traffic or UI frames.
         runCatching {
             val appCtx = context.applicationContext
             DebugLogVariant.logcat(TAG, level, area, message, cause)

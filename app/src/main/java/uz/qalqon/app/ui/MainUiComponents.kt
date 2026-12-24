@@ -7,7 +7,6 @@ import android.app.AlertDialog
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
@@ -23,7 +22,6 @@ import android.widget.TextView
 import java.util.Locale
 
 /** Shared native View components and dialog styling helpers for MainActivity screens. */
-private val CATEGORY_COLORED_KEYS = setOf("malicious", "risky", "play")
 private val DESTRUCTIVE_KEYWORDS = listOf(
     "delete", "remove", "uninstall", "turn off", "pause",
     "удал", "отключ", "выключ", "приостанов", "o‘chir", "ўчир",
@@ -262,20 +260,13 @@ internal fun MainActivity.segmentedChoices(
                 maxLines = 2
                 setPadding(dp(4), dp(6), dp(4), dp(6))
                 setTypeface(typeface, Typeface.BOLD)
-                val categoryColor = when (value) {
-                    "malicious" -> p.red
-                    "risky" -> if (p.bg == 0xFF0A1024.toInt())
-                        0xFFFFB44F.toInt() else 0xFFA76100.toInt()
-                    "play" -> p.green
-                    else -> p.blue
-                }
                 minHeight = dp(53)
                 isClickable = true; isFocusable = true
                 contentDescription = label
                 fun select(key: String) {
                     val active = key == value
                     isSelected = active
-                    setTextColor(if (active || value in CATEGORY_COLORED_KEYS) categoryColor else p.muted)
+                    setTextColor(if (active) p.blue else p.muted)
                     background = RippleDrawable(ColorStateList.valueOf(0x336BA1FF),
                         UiKit.shape(if (active) p.card else Color.TRANSPARENT, dp(17).toFloat(),
                             if (active) p.border else null, dp(1)), null)
@@ -375,59 +366,4 @@ internal fun MainActivity.styleDialog(dialog: AlertDialog) {
         }
     }
     dialog.window?.setLayout(dialogWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
-}
-
-/** Warning stays actionable: users can inspect the actual findings before dismissing it. */
-internal fun MainActivity.showThreatWarning(heading: String, detail: String, destination: String = "file_result") {
-    if (isFinishing || isDestroyed) return
-    val panel = UiKit.stack(this, 22).apply {
-        background = UiKit.shape(p.card, dp(24).toFloat())
-    }
-    val icon = UiKit.Icon(this, "shield", p.red)
-    panel.addView(icon, LinearLayout.LayoutParams(dp(56), dp(56)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-    val title = text(heading, 21f, bold = true).apply { gravity = Gravity.CENTER }
-    panel.addView(title)
-    gap(panel, 14)
-    panel.addView(text(detail, 16f).apply { gravity = Gravity.CENTER })
-    gap(panel, 18)
-    val button = TextView(this).apply {
-        text = l("Tushundim", "Тушундим", "Понятно", "I Understand")
-        textSize = 17f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        isClickable = true
-        isFocusable = true
-        background = UiKit.gradient(dp(16).toFloat())
-    }
-    val review = TextView(this).apply {
-        text = l("Natijalarni ko‘rish", "Натижаларни кўриш", "Посмотреть результаты", "View results")
-        textSize = 17f
-        setTypeface(typeface, Typeface.BOLD)
-        setTextColor(p.blue)
-        gravity = Gravity.CENTER
-        isClickable = true
-        isFocusable = true
-        background = UiKit.shape(p.tint, dp(16).toFloat())
-    }
-    panel.addView(review, LinearLayout.LayoutParams(-1, dp(55)))
-    gap(panel, 9)
-    panel.addView(button, LinearLayout.LayoutParams(-1, dp(55)))
-    val dialog = AlertDialog.Builder(this).setView(panel).create()
-    review.setOnClickListener {
-        dialog.dismiss()
-        if (destination == "scan") openSavedScanResults() else show(destination)
-    }
-    button.setOnClickListener { dialog.dismiss() }
-    // Configure the window before its first frame, not in an onShow callback.
-    // Resizing in onShow used to flash a tiny dialog at the upper-left.
-    dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-    dialog.window?.setGravity(Gravity.CENTER)
-    dialog.window?.setWindowAnimations(0)
-    dialog.window?.protectTouches()
-    trackDialog(dialog)
-    if (isFinishing || isDestroyed) return
-    dialog.show()
-    dialog.window?.setLayout((resources.displayMetrics.widthPixels * .88f).toInt(),
-        ViewGroup.LayoutParams.WRAP_CONTENT)
 }

@@ -1,18 +1,16 @@
 package uz.qalqon.app.security
 
 /**
- * Pure-Kotlin dynamic scope and burst-throttle policy for [InstallGuardService].
+ * Pure-Kotlin dynamic scope and burst-throttle policy for [BrowserGuardService].
  *
  * Android's `AccessibilityServiceInfo.packageNames` treats `null` or an empty array as
  * "monitor all packages". To guarantee the service never runs globally in the background:
- * - When inactive (`!accepted || !guardEnabled || paused`), `eventTypes = 0` and
- *   `packageNames = setOf(selfPackage)` (non-empty).
- * - During normal active protection, events are scoped strictly to verified system
- *   package installers and (when web protection is active) installed supported browsers,
- *   without `TYPE_WINDOWS_CHANGED`.
- * - Only while a QALQON warning overlay is visible or an installer dismissal is in flight
- *   (`overlayOrDismissActive == true`) does scope widen temporarily so leaving the app or
- *   Play Protect appearing can dismiss/reset the overlay immediately.
+ * - When inactive (`!accepted || !guardEnabled || paused || !webProtectionActive`),
+ *   `eventTypes = 0` and `packageNames = setOf(selfPackage)` (non-empty).
+ * - During normal active protection, events are scoped strictly to installed supported
+ *   browsers (when web protection is active), without `TYPE_WINDOWS_CHANGED`.
+ * - Only while a QALQON phishing warning overlay is visible (`overlayActive == true`)
+ *   does scope widen temporarily so leaving the browser can dismiss the overlay immediately.
  */
 internal object AccessibilityScopePolicy {
     const val EVENT_WINDOW_STATE_CHANGED = 0x00000020
@@ -33,38 +31,34 @@ internal object AccessibilityScopePolicy {
         guardEnabled: Boolean,
         paused: Boolean,
         webProtectionActive: Boolean,
-        verifiedInstallers: Set<String>,
         installedActiveBrowsers: Set<String>,
         selfPackage: String,
-        overlayOrDismissActive: Boolean
+        overlayActive: Boolean
     ): Scope {
-        if (!accepted || !guardEnabled || paused) {
+        if (!accepted || !guardEnabled || paused || !webProtectionActive) {
             return Scope(
                 eventTypes = 0,
                 packageNames = setOf(selfPackage),
                 wideOverlayWatch = false
             )
         }
-        if (overlayOrDismissActive) {
+        if (overlayActive) {
             return Scope(
                 eventTypes = OVERLAY_EVENTS,
                 packageNames = null,
                 wideOverlayWatch = true
             )
         }
-        val targets = LinkedHashSet<String>(
-            verifiedInstallers.size + if (webProtectionActive) installedActiveBrowsers.size else 0
-        )
-        for (pkg in verifiedInstallers) {
+        val targets = LinkedHashSet<String>(installedActiveBrowsers.size)
+        for (pkg in installedActiveBrowsers) {
             if (pkg.isNotEmpty()) targets.add(pkg)
         }
-        if (webProtectionActive) {
-            for (pkg in installedActiveBrowsers) {
-                if (pkg.isNotEmpty()) targets.add(pkg)
-            }
-        }
         if (targets.isEmpty()) {
-            targets.add(selfPackage)
+            return Scope(
+                eventTypes = 0,
+                packageNames = setOf(selfPackage),
+                wideOverlayWatch = false
+            )
         }
         return Scope(
             eventTypes = BASE_EVENTS,

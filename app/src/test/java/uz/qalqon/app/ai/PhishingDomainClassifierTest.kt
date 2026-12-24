@@ -7,7 +7,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
-import uz.qalqon.app.core.HistoryEventPolicy
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
@@ -230,16 +229,6 @@ class PhishingDomainClassifierTest {
         val parsed = psl.parse("foo.com.uz")
         assertEquals("com.uz", parsed.suffix)
         assertEquals("foo", parsed.sld)
-    }
-
-    @Test
-    fun historyEventPolicyTreatsAiBlockedAsNonAppWebEvent() {
-        val resolved = HistoryEventPolicy.resolve(
-            source = "AI Phishing Shield",
-            rawVerdict = "AI_BLOCKED",
-            detail = "Blocked suspected phishing website locally on-device"
-        )
-        assertEquals(HistoryEventPolicy.ResolvedKind.OTHER, resolved.kind)
     }
 
     @Test

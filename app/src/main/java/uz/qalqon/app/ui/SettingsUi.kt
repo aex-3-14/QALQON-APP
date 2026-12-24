@@ -18,11 +18,9 @@ import android.widget.Toast
 import uz.qalqon.app.ai.AiPhishingStore
 import uz.qalqon.app.ai.SensitivityProfile
 import uz.qalqon.app.core.Prefs
-import uz.qalqon.app.security.BackgroundScanJob
 import uz.qalqon.app.security.PauseControl
 import uz.qalqon.app.updates.AllowlistUpdater
 import uz.qalqon.app.updates.AppAllowlistUpdater
-import uz.qalqon.app.updates.ThreatStore
 import uz.qalqon.app.updates.ThreatUpdater
 import uz.qalqon.app.vpn.AppCategory
 import uz.qalqon.app.vpn.PrivateDnsStatus
@@ -49,7 +47,7 @@ private fun MainActivity.ensureAiPreloadCallback() {
     }
 }
 
-/** More/Settings tab, Detailed settings, Privacy, Scan settings, Updates, and Web/DNS protection screens. */
+/** More/Settings tab, Detailed settings, Privacy, Updates, and Web/DNS protection screens. */
 internal fun MainActivity.backToMore(
     c: LinearLayout,
     title: String,
@@ -108,10 +106,10 @@ internal fun MainActivity.advanced(c: LinearLayout) {
         add(block, l("Vaqtincha to‘xtatish", "Вақтинча тўхтатиш", "Временно приостановить", "Pause temporarily"),
             18f, bold = true)
         gap(block, 6)
-        add(block, l("Saytlar, ilovalarni tekshirish va o‘rnatish himoyasi vaqtincha to‘xtaydi.",
-            "Сайтлар, иловаларни текшириш ва ўрнатиш ҳимояси вақтинча тўхтайди.",
-            "Защита сайтов, сканирование и контроль установки временно остановятся.",
-            "Website protection, scanning and installation guard will all pause."), 13f, muted = true)
+        add(block, l("Saytlar va brauzer ogohlantirishlari vaqtincha to‘xtaydi.",
+            "Сайтлар ва браузер огоҳлантиришлари вақтинча тўхтайди.",
+            "Защита сайтов и предупреждения в браузере временно остановятся.",
+            "Website protection and browser warnings will pause."), 13f, muted = true)
         gap(block, 10)
         if (Prefs.isPaused(this)) {
             button(block, l("Himoyani davom ettirish", "Ҳимояни давом эттириш", "Возобновить защиту", "Resume protection")) {
@@ -310,12 +308,6 @@ internal fun MainActivity.advancedDetails(c: LinearLayout) {
                 "Все поддерживаемые браузеры и мессенджеры защищены",
                 "All supported browsers and messengers protected"),
             onRow = { show("vpn_exclusions") })
-        panel.addView(UiKit.divider(this))
-        row(panel, "shield", l("Ilovalarni tekshirish", "Иловаларни текшириш", "Проверка приложений", "App scanning"),
-            l("Tizim ilovalari va katta fayllar sozlamalari",
-                "Тизим иловалари ва катта файллар созламалари",
-                "Системные приложения и большие файлы",
-                "System apps and large-file options"), onRow = { show("scan_settings") })
     }
     card(c) { panel ->
         add(panel, l("XIZMAT", "ХИЗМАТ", "СЕРВИС", "SERVICE"), 12f, bold = true, muted = true)
@@ -351,12 +343,12 @@ internal fun MainActivity.privacy(c: LinearLayout) {
     card(c) { panel ->
         add(panel, l("MUHIM RUXSATLAR", "МУҲИМ РУХСАТЛАР", "ВАЖНЫЕ РАЗРЕШЕНИЯ", "KEY PERMISSIONS"),
             12f, bold = true, muted = true)
-        row(panel, "shield", l("O‘rnatish va brauzer himoyasi (Maxsus imkoniyatlar)", "Ўрнатиш ва браузер ҳимояси (Accessibility)",
-            "Защита установки и браузера (Спецвозможности)", "Install & browser guard (Accessibility)"),
-            l("Ixtiyoriy ruxsat: faqat tanilgan APK o‘rnatish oynalarini yopish hamda qo‘llab-quvvatlanadigan brauzerlarning manzil satridagi asosiy domenni fishingga tekshirish uchun. Sahifa mazmuni, to‘liq havolalar, yozishmalar va parollar o‘qilmaydi hamda qurilmadan tashqariga yuborilmaydi.",
-                "Ихтиёрий рухсат: фақат танилган APK ўрнатиш ойналарини ёпиш ва браузер манзил сатридаги асосий доменни фишингга текшириш учун. Саҳифа мазмуни, тўлиқ ҳаволалар, хабарлар ва пароллар ўқилмайди.",
-                "Необязательное разрешение: только для закрытия рискованных окон установки APK и проверки основного домена в адресной строке поддерживаемых браузеров. Содержимое страниц, полные URL, переписки и пароли не читаются и не отправляются в сеть.",
-                "Optional permission: used only on-device to dismiss risky APK install screens and check the main domain in supported browser address bars for phishing. Never reads webpage content, full URL paths, messages, or passwords."))
+        row(panel, "shield", l("Brauzer fishing himoyasi (Maxsus imkoniyatlar)", "Браузер фишинг ҳимояси (Accessibility)",
+            "Защита браузера от фишинга (Спецвозможности)", "Browser phishing guard (Accessibility)"),
+            l("Ixtiyoriy ruxsat: faqat qo‘llab-quvvatlanadigan brauzerlarning manzil satridagi asosiy domenni fishingga tekshirish uchun. Sahifa mazmuni, to‘liq havolalar, yozishmalar va parollar o‘qilmaydi hamda qurilmadan tashqariga yuborilmaydi.",
+                "Ихтиёрий рухсат: фақат қўллаб-қувватланадиган браузерларнинг манзил сатридаги асосий доменни фишингга текшириш учун. Саҳифа мазмуни, тўлиқ ҳаволалар, хабарлар ва пароллар ўқилмайди.",
+                "Необязательное разрешение: только для проверки основного домена в адресной строке поддерживаемых браузеров. Содержимое страниц, полные URL, переписки и пароли не читаются и не отправляются в сеть.",
+                "Optional permission: used only on-device to check the main domain in supported browser address bars for phishing. Never reads webpage content, full URL paths, messages, or passwords."))
         panel.addView(UiKit.divider(this))
         row(panel, "globe", l("VPN ruxsati", "VPN рухсати", "Разрешение VPN", "VPN permission"),
             l("Nima uchun kerak: faqat brauzer va messenjerlardagi zararli sayt manzillarini tekshirish uchun. Boshqa ilovalar va yozishmalar kuzatilmaydi.",
@@ -364,17 +356,11 @@ internal fun MainActivity.privacy(c: LinearLayout) {
                 "Зачем нужно: чтобы проверять адреса сайтов только в браузерах и мессенджерах. Содержимое переписок не читается.",
                 "Why it is needed: filters website addresses only for supported browsers and messengers. Other apps keep normal access."))
         panel.addView(UiKit.divider(this))
-        row(panel, "download", l("Fayllarga kirish", "Файлларга кириш", "Доступ к файлам", "File access"),
-            l("Nima uchun kerak: telefon xotirasiga yuklab olingan APK fayllarni topish va tekshirish uchun. Shaxsiy rasmlar yoki hujjatlar yuborilmaydi.",
-                "Нима учун керак: хотирага юклаб олинган APK файлларни топиш ва текшириш учун.",
-                "Зачем нужно: для поиска и проверки скачанных APK-файлов в памяти устройства.",
-                "Why it is needed: scans APK files saved in device storage. Personal photos or documents are never sent anywhere."))
-        panel.addView(UiKit.divider(this))
         row(panel, "bell", l("Bildirishnomalar", "Билдиришномалар", "Уведомления", "Notifications"),
-            l("Nima uchun kerak: xavfli ilova aniqlanganda yoki fon tekshiruvi tugaganda sizni ogohlantirish uchun.",
-                "Нима учун керак: хавфли илова топилганда сизни огоҳлантириш учун.",
-                "Зачем нужно: чтобы предупреждать вас о найденных угрозах и результатах фоновых проверок.",
-                "Why it is needed: alerts you immediately when a dangerous app is found or a background scan completes."))
+            l("Nima uchun kerak: veb-himoya holati, fishing bloklari va Private DNS haqida sizni ogohlantirish uchun.",
+                "Нима учун керак: веб-ҳимоя ҳолати, фишинг блоклари ва Private DNS ҳақида сизни огоҳлантириш учун.",
+                "Зачем нужно: чтобы предупреждать о состоянии веб-защиты, блокировке фишинга и конфликтах Private DNS.",
+                "Why it is needed: alerts you about website protection status, phishing blocks, and Private DNS conflicts."))
     }
     card(c) { panel ->
         row(panel, "info", l("Maxfiylik haqida", "Махфийлик ҳақида", "О конфиденциальности", "About privacy"),
@@ -389,8 +375,8 @@ internal fun MainActivity.privacy(c: LinearLayout) {
         panel.addView(UiKit.divider(this))
         row(panel, "file", l("Uchinchi tomon eslatmalari", "Учинчи томон эслатмалари",
             "Уведомления о третьих сторонах", "Third-party notices"),
-            l("Droidware, MalwareBazaar, FUSION-3, GPL-3.0", "Droidware, MalwareBazaar, FUSION-3, GPL-3.0",
-                "Droidware, MalwareBazaar, FUSION-3, GPL-3.0", "Droidware, MalwareBazaar, FUSION-3, GPL-3.0"),
+            l("FUSION-5.3, Quad9, gVisor, GPL-3.0", "FUSION-5.3, Quad9, gVisor, GPL-3.0",
+                "FUSION-5.3, Quad9, gVisor, GPL-3.0", "FUSION-5.3, Quad9, gVisor, GPL-3.0"),
             onRow = { show("third_party_notices") })
     }
     button(c, l("Ruxsatlar holatini ko‘rish", "Рухсатлар ҳолатини кўриш",
@@ -404,74 +390,12 @@ internal fun MainActivity.privacyInfo(c: LinearLayout) {
     legalContent(c, beforeConsent = false)
 }
 
-internal fun MainActivity.scanSettings(c: LinearLayout) {
-    backToMore(c, l("Ilovalarni tekshirish", "Иловаларни текшириш", "Проверка приложений", "App scanning"),
-        l("Oddiy tekshiruv Asosiy bo‘limida", "Оддий текширув Асосий бўлимида",
-            "Обычная проверка — на главном экране", "Regular scanning is on the Home screen"), "advanced_details")
-    card(c) { block ->
-        row(block, "radar", l("Avtomatik tekshirish", "Автоматик текшириш",
-            "Автоматическая проверка", "Automatic scanning"),
-            { l("QALQON vaqti-vaqti bilan tekshiradi", "QALQON вақти-вақти билан текширади",
-                "Периодически проверять приложения", "Check apps periodically") },
-            checked = { Prefs.backgroundScan(this) }, onSwitch = {
-                Prefs.setBackgroundScan(this, it); BackgroundScanJob.schedule(this)
-            })
-        block.addView(UiKit.divider(this))
-        row(block, "file", l("Katta fayllarni ham tekshirish", "Катта файлларни ҳам текшириш",
-            "Проверять большие файлы", "Check large files"),
-            { l("150 MB dan katta yuklangan fayllarni ham tekshirish (ko‘proq vaqt olishi mumkin)",
-                "150 МБ дан катта юкланган файлларни ҳам текшириш (кўпроқ вақт олиши мумкин)",
-                "Также проверять загруженные файлы крупнее 150 МБ (может занять больше времени)",
-                "Also check downloaded files over 150 MB (may take longer)") },
-            checked = { Prefs.scanLargeFiles(this) }, onSwitch = {
-                Prefs.setScanLargeFiles(this, it)
-            })
-        block.addView(UiKit.divider(this))
-        add(block, l("Oddiy tekshiruv avtomatik ishlaydi. Batafsil tekshiruvni Asosiy oynadan boshlashingiz mumkin.",
-            "Оддий текширув автоматик ишлайди. Батафсил текширув Асосий ойнада.",
-            "Обычная проверка выполняется автоматически. Подробную проверку можно начать на главном экране.",
-            "Normal scans run automatically. Start a detailed scan from the main screen."), 13f, muted = true)
-        block.addView(UiKit.divider(this))
-        add(block, l("Tizim ilovalari faqat so‘rov bo‘yicha tekshiriladi.",
-            "Тизим иловалари фақат сўров бўйича текширилади.",
-            "Системные приложения проверяются только по запросу.",
-            "System apps are checked only when you request it."), 13f, muted = true)
-        button(block, l("Tizim ilovalarini tekshirish", "Тизим иловаларини текшириш",
-            "Проверить системные приложения", "Check system apps"), primary = false) {
-            startDeviceScan(systemOnly = true)
-        }
-    }
-    if (!storageGranted()) card(c) { block ->
-        add(block, l("Yuklab olingan fayllarni tekshirish uchun xotiraga ruxsat bering.",
-            "Юклаб олинган файлларни текшириш учун хотирага рухсат беринг.",
-            "Чтобы проверить загруженные файлы, разрешите доступ к памяти.",
-            "Allow storage access to check downloaded app files."), 14f)
-        gap(block, 10)
-        button(block, l("Ruxsat berish", "Рухсат бериш", "Разрешить доступ", "Allow access"),
-            primary = false) { fileAccessSettings() }
-    }
-    button(c, l("Xotiradagi APK fayllar", "Хотирадаги APK файллар",
-        "APK-файлы в памяти", "APK files in storage"), primary = false) { show("stored_apks") }
-}
-
 internal fun MainActivity.updateSettings(c: LinearLayout) {
-    if (!ThreatStore.isLoaded() && !threatWaiterPending) {
-        threatWaiterPending = true
-        val actRef = WeakReference(this)
-        val mainHandler = handler
-        ThreatStore.preloadAsync(applicationContext) {
-            mainHandler.post {
-                val act = actRef.get() ?: return@post
-                act.threatWaiterPending = false
-                if (!act.isFinishing && !act.isDestroyed && act.page == "update_settings") act.render()
-            }
-        }
-    }
     backToMore(c, l("Yangilanishlar", "Янгиланишлар", "Обновления", "Updates"),
-        l("Zararli ilovalar bazasi ilova ichida oflayn ishlaydi; sayt va ilova ro‘yxatlari avtomatik yangilanadi",
-            "Зарарли иловалар базаси илова ичида офлайн ишлайди; сайт ва илова рўйхатлари автоматик янгиланади",
-            "База угроз работает офлайн внутри приложения; списки сайтов и приложений обновляются автоматически",
-            "Threat databases run offline inside the app; website and app lists update automatically"), "advanced_details")
+        l("AI fishing modeli ilova ichida oflayn ishlaydi; sayt va ilova ro‘yxatlari avtomatik yangilanadi",
+            "AI фишинг модели илова ичида офлайн ишлайди; сайт ва илова рўйхатлари автоматик янгиланади",
+            "AI-модель работает офлайн внутри приложения; списки сайтов и приложений обновляются автоматически",
+            "The AI phishing model runs offline inside the app; website and app lists update automatically"), "advanced_details")
     card(c) { block ->
         row(block, "check", l("Avtomatik yangilash", "Автоматик янгилаш",
             "Автоматическое обновление", "Automatic updates"),
@@ -480,28 +404,6 @@ internal fun MainActivity.updateSettings(c: LinearLayout) {
             checked = { Prefs.autoUpdates(this) }, onSwitch = {
                 Prefs.setAutoUpdates(this, it); ThreatUpdater.schedule(this)
             })
-        block.addView(UiKit.divider(this))
-        val totalBundled = ThreatStore.totalBundledCount(this)
-        val dwCount = ThreatStore.droidwareCount(this)
-        val mbCount = ThreatStore.malwareBazaarCount(this)
-        info(block, l("Zararli ilovalar bazasi (oflayn)", "Зарарли иловалар базаси (офлайн)",
-            "База угроз (офлайн)", "Malware databases (offline)"),
-            when {
-                totalBundled > 0 && mbCount > 0 -> l("2 ta ichki baza ($totalBundled)",
-                    "2 та ички база ($totalBundled)", "2 встроенные базы ($totalBundled)",
-                    "2 built-in DBs ($totalBundled)")
-                totalBundled > 0 -> l("Ichki baza ($totalBundled)",
-                    "Ички база ($totalBundled)", "Встроенная база ($totalBundled)",
-                    "Built-in DB ($totalBundled)")
-                else -> l("Yuklanmoqda…", "Юкланмоқда…", "Загружается…", "Loading…")
-            })
-        if (dwCount > 0 || mbCount > 0) {
-            info(block, "Droidware", if (dwCount > 0) dwCount.toString() else "—", good = dwCount > 0)
-            info(block, "MalwareBazaar",
-                if (mbCount > 0) mbCount.toString()
-                else l("Kiritilmagan", "Киритилмаган", "Не включена", "Not bundled"),
-                good = mbCount > 0)
-        }
         val aiVer = AiPhishingStore.bundledVersion(this)
         val aiVerLabel = if (aiVer.isNotBlank()) {
             if (aiVer[0].isDigit()) "v$aiVer" else aiVer
@@ -541,14 +443,6 @@ internal fun MainActivity.updateSettings(c: LinearLayout) {
         }
         gap(block, 13)
         button(block, l("Hozir yangilash", "Ҳозир янгилаш", "Обновить сейчас", "Update now")) { updateThreats() }
-    }
-    card(c) { block ->
-        add(block, ThreatUpdater.MALWAREBAZAAR_ATTRIBUTION, 12.5f, muted = true)
-        gap(block, 6)
-        add(block, l("Ma’lumotlar abuse.ch foydalanish shartlariga bo‘ysunadi.",
-            "Маълумотлар abuse.ch фойдаланиш шартларига бўйсунади.",
-            "Данные регулируются Условиями использования abuse.ch.",
-            "Data remains subject to the abuse.ch Terms of Use."), 12f, muted = true)
     }
 }
 

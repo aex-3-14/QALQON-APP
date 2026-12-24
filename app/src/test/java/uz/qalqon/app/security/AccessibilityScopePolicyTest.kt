@@ -10,7 +10,6 @@ import org.junit.Test
 class AccessibilityScopePolicyTest {
 
     private val selfPkg = "uz.qalqon.security"
-    private val installers = setOf("com.android.packageinstaller", "com.google.android.packageinstaller")
     private val browsers = setOf("com.android.chrome", "org.mozilla.firefox")
 
     @Test
@@ -21,30 +20,36 @@ class AccessibilityScopePolicyTest {
                 guardEnabled = true,
                 paused = false,
                 webProtectionActive = true,
-                verifiedInstallers = installers,
                 installedActiveBrowsers = browsers,
                 selfPackage = selfPkg,
-                overlayOrDismissActive = true
+                overlayActive = true
             ),
             AccessibilityScopePolicy.resolveScope(
                 accepted = true,
                 guardEnabled = false,
                 paused = false,
                 webProtectionActive = true,
-                verifiedInstallers = installers,
                 installedActiveBrowsers = browsers,
                 selfPackage = selfPkg,
-                overlayOrDismissActive = true
+                overlayActive = true
             ),
             AccessibilityScopePolicy.resolveScope(
                 accepted = true,
                 guardEnabled = true,
                 paused = true,
                 webProtectionActive = true,
-                verifiedInstallers = installers,
                 installedActiveBrowsers = browsers,
                 selfPackage = selfPkg,
-                overlayOrDismissActive = true
+                overlayActive = true
+            ),
+            AccessibilityScopePolicy.resolveScope(
+                accepted = true,
+                guardEnabled = true,
+                paused = false,
+                webProtectionActive = false,
+                installedActiveBrowsers = browsers,
+                selfPackage = selfPkg,
+                overlayActive = true
             )
         )
 
@@ -57,76 +62,53 @@ class AccessibilityScopePolicyTest {
     }
 
     @Test
-    fun activeWithVpnOffMonitorsOnlyVerifiedInstallersWithoutWindowsChanged() {
-        val scope = AccessibilityScopePolicy.resolveScope(
-            accepted = true,
-            guardEnabled = true,
-            paused = false,
-            webProtectionActive = false,
-            verifiedInstallers = installers,
-            installedActiveBrowsers = browsers,
-            selfPackage = selfPkg,
-            overlayOrDismissActive = false
-        )
-
-        val expectedEvents = AccessibilityScopePolicy.EVENT_WINDOW_STATE_CHANGED or
-            AccessibilityScopePolicy.EVENT_WINDOW_CONTENT_CHANGED
-        assertEquals(expectedEvents, scope.eventTypes)
-        assertEquals(0, scope.eventTypes and AccessibilityScopePolicy.EVENT_WINDOWS_CHANGED)
-        assertEquals(installers, scope.packageNames)
-        assertFalse(scope.wideOverlayWatch)
-    }
-
-    @Test
-    fun activeWithVpnOnMonitorsVerifiedInstallersAndInstalledBrowsers() {
+    fun activeWithWebProtectionOnMonitorsOnlyInstalledBrowsersWithoutWindowsChanged() {
         val scope = AccessibilityScopePolicy.resolveScope(
             accepted = true,
             guardEnabled = true,
             paused = false,
             webProtectionActive = true,
-            verifiedInstallers = installers,
             installedActiveBrowsers = browsers,
             selfPackage = selfPkg,
-            overlayOrDismissActive = false
+            overlayActive = false
         )
 
         val expectedEvents = AccessibilityScopePolicy.EVENT_WINDOW_STATE_CHANGED or
             AccessibilityScopePolicy.EVENT_WINDOW_CONTENT_CHANGED
         assertEquals(expectedEvents, scope.eventTypes)
         assertEquals(0, scope.eventTypes and AccessibilityScopePolicy.EVENT_WINDOWS_CHANGED)
-        assertEquals(installers + browsers, scope.packageNames)
+        assertEquals(browsers, scope.packageNames)
         assertFalse(scope.wideOverlayWatch)
     }
 
     @Test
-    fun activeWithEmptyTargetsFallsBackToSelfPackageRatherThanNullOrEmpty() {
+    fun activeWithEmptyBrowsersDisablesEventsAndFallsBackToSelfPackage() {
         val scope = AccessibilityScopePolicy.resolveScope(
             accepted = true,
             guardEnabled = true,
             paused = false,
-            webProtectionActive = false,
-            verifiedInstallers = emptySet(),
-            installedActiveBrowsers = browsers,
+            webProtectionActive = true,
+            installedActiveBrowsers = emptySet(),
             selfPackage = selfPkg,
-            overlayOrDismissActive = false
+            overlayActive = false
         )
 
+        assertEquals(0, scope.eventTypes)
         assertNotNull(scope.packageNames)
         assertEquals(setOf(selfPkg), scope.packageNames)
         assertFalse(scope.wideOverlayWatch)
     }
 
     @Test
-    fun overlayOrDismissActiveTemporarilyWidensScopeIncludingWindowsChanged() {
+    fun overlayActiveTemporarilyWidensScopeIncludingWindowsChanged() {
         val scope = AccessibilityScopePolicy.resolveScope(
             accepted = true,
             guardEnabled = true,
             paused = false,
-            webProtectionActive = false,
-            verifiedInstallers = installers,
+            webProtectionActive = true,
             installedActiveBrowsers = browsers,
             selfPackage = selfPkg,
-            overlayOrDismissActive = true
+            overlayActive = true
         )
 
         val expectedEvents = AccessibilityScopePolicy.EVENT_WINDOW_STATE_CHANGED or

@@ -25,8 +25,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Independent staggered scheduler for GitHub DNS/app allowlist updates.
- * Threat hash databases (`builtin_hashes.txt` and `apk_hashes.jsonl.gz`) are bundled
- * offline and updated exclusively through QALQON app releases.
+ * The offline AI phishing model (`ai_model/`) is bundled inside the app
+ * and updated exclusively through QALQON app releases.
  *
  * Anti-thundering-herd strategy:
  * - Each installation selects a random 12-hour phase (15 min .. 9 hours) combined with
@@ -68,8 +68,6 @@ object ThreatUpdater {
     internal const val MAX_OFFLINE_RETRY_MS = 24L * 60L * 60_000L
 
     private val rng = SecureRandom()
-
-    const val MALWAREBAZAAR_ATTRIBUTION = ThreatStore.MALWAREBAZAAR_ATTRIBUTION
 
     private fun prefs(c: Context) =
         c.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -403,7 +401,7 @@ object ThreatUpdater {
 
     fun schedule(c: Context) {
         val wm = WorkManager.getInstance(c.applicationContext)
-        // Cancel obsolete threat-DB workers from earlier app releases.
+        // Cancel obsolete threat-DB and scan workers from earlier app releases.
         wm.cancelUniqueWork(LEGACY_WEEKLY_SYNC_WORK)
         wm.cancelUniqueWork("qalqon_threat_update_6h")
         wm.cancelUniqueWork("qalqon_threat_update_24h")
@@ -411,6 +409,12 @@ object ThreatUpdater {
         wm.cancelUniqueWork("qalqon_threat_update_first_v062")
         wm.cancelUniqueWork("qalqon_allowlist_update_first")
         wm.cancelUniqueWork(LEGACY_ALLOWLIST_PERIODIC_24H)
+        wm.cancelUniqueWork("qalqon_manual_device_scan")
+        wm.cancelUniqueWork("qalqon_post_install_scan_queue")
+        wm.cancelUniqueWork("qalqon_app_scan_12h")
+        wm.cancelUniqueWork("qalqon_app_scan_once")
+        wm.cancelUniqueWork("qalqon_app_scan_first")
+        wm.cancelUniqueWork("qalqon_scan_after_threat_update")
 
         if (!Prefs.accepted(c) || Prefs.isPaused(c) || !Prefs.autoUpdates(c)) {
             wm.cancelUniqueWork(ALLOWLIST_PERIODIC)
@@ -459,10 +463,6 @@ object ThreatUpdater {
             }
         }
         return result
-    }
-
-    fun purgeOldKey(c: Context) {
-        ThreatStore.ensure(c)
     }
 }
 

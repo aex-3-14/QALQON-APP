@@ -7,6 +7,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.ui.MainActivity
+import uz.qalqon.app.vpn.Quad9VpnService
 
 class GuardTileService : TileService() {
     override fun onStartListening() { super.onStartListening(); updateTile() }
@@ -26,8 +27,12 @@ class GuardTileService : TileService() {
 
     private fun updateTile() {
         qsTile?.apply {
-            state = if (Prefs.effective(this@GuardTileService) && InstallGuardService.connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            label = "QALQON Guard"
+            val active = Prefs.accepted(this@GuardTileService) &&
+                Prefs.vpnAllowed(this@GuardTileService) &&
+                !Prefs.isPaused(this@GuardTileService) &&
+                Quad9VpnService.isRunning
+            state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            label = "QALQON"
             updateTile()
         }
     }

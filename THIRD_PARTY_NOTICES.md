@@ -4,31 +4,9 @@ QALQON's application source code is licensed under the **GNU General Public Lice
 
 ---
 
-## 1. Threat Intelligence Data
+## 1. Offline AI Phishing Model (`FUSION-5.3`) — Compiled App Releases Only
 
-### MalwareBazaar (abuse.ch) — Bundled in Compiled App Releases Only
-
-> Malware hash data courtesy of abuse.ch MalwareBazaar (https://bazaar.abuse.ch), provided in collaboration with Spamhaus Technology. Used with permission.
-
-- **Terms:** The MalwareBazaar dataset remains subject to the **abuse.ch Terms of Use**. It is **not** licensed as CC0 and is **not** covered by QALQON's GPL-3.0 license.
-- **Distribution restriction:** Per abuse.ch MalwareBazaar's distribution policy, `apk_hashes.jsonl.gz` is included strictly inside official compiled QALQON app releases and is **excluded** from this public GitHub source repository (and is not distributed as a standalone public hash list).
-
-### Droidware Android Malware Dataset (Version 2)
-
-- **Title:** Droidware Android Malware Dataset (Version 2)
-- **Published:** 5 May 2026
-- **DOI:** `10.17632/x7sb4g2kkv.2`
-- **Source:** <https://data.mendeley.com/datasets/x7sb4g2kkv/2>
-- **Contributors:** Arvind Prasad, Sumit Kumar (Cybersecurity Lab, GLA University)
-- **License:** Creative Commons Attribution 4.0 International (**CC BY 4.0**) — <https://creativecommons.org/licenses/by/4.0/>
-- **Description:** Droidware contains 265,423 Android app instances (140,722 benign and 124,701 malicious) collected up to 2026, each uniquely identified by its SHA-256 hash and represented by 68 features extracted from function call graphs, permission metadata, and Java source code with binary labels (`0` = benign, `1` = malicious).
-- **Usage & Changes Made:** `app/src/main/assets/builtin_hashes.txt` contains 124,685 unique SHA-256 hashes extracted and deduplicated from the 124,701 malicious-labeled app instances in Droidware Version 2. This dataset file remains governed by CC BY 4.0 (not GPL-3.0).
-
----
-
-## 2. Offline AI Phishing Model (`FUSION-5.3`) — Compiled App Releases Only
-
-Compiled QALQON app releases bundle the offline **FUSION-5.3** (`fusion5_3_compact_int8`) domain phishing detection model (`app/src/main/assets/ai_model/fusion5_3_compact_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `infra_taxonomy.json`, `infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`, and companion feature artifacts). All `app/src/main/assets/ai_model/` artifacts are **bundled in compiled releases only and intentionally excluded from this public source-only GitHub beta repository**, and are not covered by GPL-3.0. In compiled releases, all inference runs 100% locally on-device using only normalized domain strings. The following datasets and open-source specifications were used to train or package its runtime tables:
+Compiled QALQON app releases bundle the offline **FUSION-5.3** (`fusion5_3_compact_int8`) domain phishing detection model (`app/src/main/assets/ai_model/fusion5_3_compact_int8.ort`, `markov_tables.bin`, `psl_rules.json.gz`, `infra_taxonomy.json`, `infra_taxonomy_v5_3.json`, `onelink_allowlist_v5_3.json`, `uzbekistan_brands_v5_3.yaml`, and companion feature artifacts). All `app/src/main/assets/ai_model/` artifacts are **bundled in compiled releases only and intentionally excluded from public source-only GitHub beta releases**, and are not covered by GPL-3.0. In compiled releases, all inference runs 100% locally on-device using only normalized domain strings. The following datasets and open-source specifications were used to train or package its runtime tables:
 
 - **PhiUSIIL Phishing URL Dataset** — Arvind Prasad & Shalini Chandra, UCI Machine Learning Repository. Licensed under Creative Commons Attribution 4.0 International (**CC BY 4.0**) — <https://creativecommons.org/licenses/by/4.0/>. Only normalized domain hostnames were used during training.
 - **Phishing.Database ACTIVE** — Mitchell Krog, Nissar Chababy, and Phishing.Database Contributors (<https://github.com/Phishing-Database/Phishing.Database>), **MIT License**:
@@ -54,16 +32,15 @@ Compiled QALQON app releases bundle the offline **FUSION-5.3** (`fusion5_3_compa
 
 ---
 
-## 3. Acknowledgments & External Services
+## 2. External Services
 
-- **APK Qo‘riqchi:** Special thanks to APK Qo‘riqchi for inspiring the Accessibility-based installation cancellation concept.
 - **Quad9 DNS (<https://quad9.net>):** Independent encrypted DNS resolver (`dns.quad9.net`) used only when the user enables optional Website Protection. Subject to Quad9's Privacy Policy (<https://quad9.net/privacy/policy/>).
 - **GitHub Raw Content (<https://github.com/aex-3-14/QALQON-Allowlist>):** Hosts the optional approved-website and supported-app allowlists fetched over HTTPS.
-- **Non-Affiliation:** QALQON is an independent open-source project and is not affiliated with, sponsored by, or endorsed by abuse.ch, Spamhaus Technology, GLA University, Microsoft / ONNX Runtime, Mozilla, Google, Majestic, NASK / CERT Polska, Phishing.Database contributors, Quad9, or GitHub.
+- **Non-Affiliation:** QALQON is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Microsoft / ONNX Runtime, Mozilla, Google, Majestic, NASK / CERT Polska, Phishing.Database contributors, Quad9, or GitHub.
 
 ---
 
-## 4. Open-Source Libraries & Build Tooling
+## 3. Open-Source Libraries & Build Tooling
 
 The following libraries are declared in `app/build.gradle.kts` and compiled into the Android application:
 - **Advanced VPN relay** (`app/libs/relay.aar`) uses the SagerNet fork of gVisor, Google B-tree and Go mobile bindings. [Bundled licenses](app/src/main/assets/vpn-licenses.txt) accompany the library. Exact versions are pinned in `vpn-engine/go.mod`.

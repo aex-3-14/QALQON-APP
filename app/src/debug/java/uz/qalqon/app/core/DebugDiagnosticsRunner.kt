@@ -25,12 +25,11 @@ import uz.qalqon.app.ai.AiPhishingStore
 import uz.qalqon.app.ai.AiReloadProfiler
 import uz.qalqon.app.ai.RiskVerdict
 import uz.qalqon.app.ai.SensitivityProfile
-import uz.qalqon.app.security.InstallGuardService
+import uz.qalqon.app.security.BrowserGuardService
 import uz.qalqon.app.security.ProtectionStatus
 import uz.qalqon.app.updates.AllowlistCodec
 import uz.qalqon.app.updates.AllowlistUpdater
 import uz.qalqon.app.updates.AppAllowlistUpdater
-import uz.qalqon.app.updates.ThreatStore
 import uz.qalqon.app.vpn.PacketCodec
 import uz.qalqon.app.vpn.PrivateDnsStatus
 import uz.qalqon.app.vpn.Quad9VpnService
@@ -125,8 +124,7 @@ internal object DebugDiagnosticsRunner {
                 "verified=${ai?.isModelVerified == true}, load#${ai?.loadCount ?: 0}, offload#${ai?.offloadCount ?: 0}, cache=${ai?.cacheSize ?: 0}"
         )
         sb.appendLine(
-            "Subsystems:   vpn=$vpnMode, guard=${InstallGuardService.connected}, " +
-                "threatDb=${ThreatStore.isLoaded()}(${ThreatStore.totalBundledCount(appCtx)})"
+            "Subsystems:   vpn=$vpnMode, browserGuard=${BrowserGuardService.connected}"
         )
         return sb.toString().trimEnd()
     }
@@ -174,7 +172,7 @@ internal object DebugDiagnosticsRunner {
         onProgress(BENCHMARK_CYCLES + 1, TOTAL_STEPS, "Checking VPN/DNS & Quad9 upstream…")
         outcomes.add(runVpnAndUpstreamSmokeTest(appCtx))
 
-        onProgress(BENCHMARK_CYCLES + 2, TOTAL_STEPS, "Checking allowlist & install guard…")
+        onProgress(BENCHMARK_CYCLES + 2, TOTAL_STEPS, "Checking allowlist & browser guard…")
         outcomes.add(runAllowlistAndGuardSmokeTest(appCtx))
 
         onProgress(TOTAL_STEPS, TOTAL_STEPS, "Formatting diagnostic report…")
@@ -348,16 +346,13 @@ internal object DebugDiagnosticsRunner {
             details.add("AllowlistCodec in-memory check: OK (${parsedSet.size} entries)")
 
             val accepted = Prefs.accepted(appCtx)
-            val enabled = Prefs.enabled(appCtx)
+            val browserGuardEnabled = Prefs.browserGuard(appCtx)
             val paused = Prefs.isPaused(appCtx)
             val accessibilityGranted = isAccessibilityGranted(appCtx)
-            val guardConnected = InstallGuardService.connected
-            val guardActive = Prefs.effective(appCtx) && accessibilityGranted && guardConnected
-            val status = ProtectionStatus.inspect(appCtx, guardActive, accessibilityGranted)
-            val threatLoaded = ThreatStore.isLoaded()
-            val threatCount = ThreatStore.totalBundledCount(appCtx)
-            details.add("InstallGuard: accepted=$accepted, enabled=$enabled, paused=$paused, accessGranted=$accessibilityGranted, connected=$guardConnected")
-            details.add("Shield: level=${status.level}, reason=${status.reason}, severity=${status.severity}, threatDbLoaded=$threatLoaded ($threatCount hashes)")
+            val guardConnected = BrowserGuardService.connected
+            val status = ProtectionStatus.inspect(appCtx)
+            details.add("BrowserGuard: accepted=$accepted, enabled=$browserGuardEnabled, paused=$paused, accessGranted=$accessibilityGranted, connected=$guardConnected")
+            details.add("Shield: level=${status.level}, reason=${status.reason}, browserGuardConnected=${status.browserGuardConnected}")
 
             SmokeOutcome("Allowlist & Guard Status", "PASS", details)
         } catch (t: Throwable) {
@@ -372,7 +367,7 @@ internal object DebugDiagnosticsRunner {
             manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
                 .any {
                     it.resolveInfo.serviceInfo.packageName == appCtx.packageName &&
-                        it.resolveInfo.serviceInfo.name == InstallGuardService::class.java.name
+                        it.resolveInfo.serviceInfo.name == BrowserGuardService::class.java.name
                 }
         }.getOrDefault(false)
         val settingsEnabled = runCatching {
@@ -380,7 +375,7 @@ internal object DebugDiagnosticsRunner {
                 .orEmpty().split(':').mapNotNull { ComponentName.unflattenFromString(it) }
                 .any {
                     it.packageName == appCtx.packageName &&
-                        it.className == InstallGuardService::class.java.name
+                        it.className == BrowserGuardService::class.java.name
                 }
         }.getOrDefault(false)
         return managerEnabled || settingsEnabled

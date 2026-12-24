@@ -1,10 +1,8 @@
 package uz.qalqon.app.ui
 
-import android.Manifest
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.net.Uri
-import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
@@ -18,7 +16,7 @@ import uz.qalqon.app.core.LegalContent
 import uz.qalqon.app.core.Prefs
 import uz.qalqon.app.updates.ThreatUpdater
 
-/** Welcome consent, legal notices, and initial 4-step permissions setup screens. */
+/** Welcome consent, legal notices, and initial 3-step permissions setup screens. */
 internal fun MainActivity.consent() {
     refreshUiCache()
     preConsentSubpage = null
@@ -34,29 +32,27 @@ internal fun MainActivity.consent() {
     gap(c, 22)
     add(c, l("Xush kelibsiz", "Хуш келибсиз", "Добро пожаловать", "Welcome"), 30f, bold = true)
     gap(c, 5)
-    add(c, l("QALQON telefoningizni shubhali ilovalar va zararli havolalardan himoyalashga yordam beradi.",
-        "QALQON телефонингизни шубҳали иловалар ва зарарли ҳаволалардан ҳимоялашга ёрдам беради.",
-        "QALQON помогает защитить телефон от подозрительных приложений и вредоносных ссылок.",
-        "QALQON helps protect your phone from suspicious apps and harmful links."), 16f, muted = true)
+    add(c, l("QALQON telefoningizni firibgar (fishing) va zararli saytlardan himoyalashga yordam beradi.",
+        "QALQON телефонингизни фирибгар (фишинг) ва зарарли сайтлардан ҳимоялашга ёрдам беради.",
+        "QALQON помогает защитить телефон от фишинговых и вредоносных сайтов.",
+        "QALQON helps protect your phone from phishing and harmful websites."), 16f, muted = true)
     gap(c, 17)
     card(c) { block ->
         add(block, l("Nimalarni bilish kerak", "Нималарни билиш керак", "Что важно знать", "Good to know"), 19f, bold = true)
         gap(block, 12)
         val facts = listOf(
-            l("O‘rnatish oynalari va brauzer manzil satri domenini faqat ixtiyoriy Accessibility ruxsatini berganingizdan keyin tekshiradi.",
-                "Ўрнатиш ойналари ва браузер манзил сатри доменини фақат ихтиёрий Accessibility рухсатини берганингиздан сўнг текширади.",
-                "Проверяет окна установки и домен в адресной строке браузера только после вашего согласия на разрешение Accessibility.",
-                "Checks installation screens and browser address-bar domains only after you optionally grant Accessibility permission."),
-            l("Xabarlaringizni o‘qimaydi.", "Хабарларингизни ўқимайди.",
-                "Не читает ваши сообщения.", "Does not read your messages."),
-            l("Ixtiyoriy veb-himoya sayt manzillarini Quad9 orqali tekshiradi.",
-                "Ихтиёрий веб-ҳимоя сайт манзилларини Quad9 орқали текширади.",
-                "Дополнительная веб-защита проверяет адреса сайтов через Quad9.",
-                "Optional web protection checks website addresses through Quad9."),
-            l("Ilovalar va yuklangan APK fayllar telefoningizning o‘zida tekshiriladi.",
-                "Иловалар ва юкланган APK файллар телефоннинг ўзида текширилади.",
-                "Проверка приложений и загруженных APK-файлов выполняется на телефоне.",
-                "Apps and downloaded APK files are checked on your phone.")
+            l("Ixtiyoriy Accessibility ruxsati faqat qo‘llab-quvvatlanadigan brauzer manzil satridagi asosiy domenni fishingga tekshiradi.",
+                "Ихтиёрий Accessibility рухсати фақат қўллаб-қувватланадиган браузер манзил сатридаги асосий доменни фишингга текширади.",
+                "Необязательное разрешение Accessibility проверяет только основной домен в адресной строке поддерживаемых браузеров.",
+                "Optional Accessibility permission checks only the main domain in supported browser address bars for phishing."),
+            l("Xabarlaringiz, parollaringiz va sahifa mazmunini o‘qimaydi.",
+                "Хабарларингиз, паролларингиз ва саҳифа мазмунини ўқимайди.",
+                "Не читает ваши сообщения, пароли и содержимое страниц.",
+                "Never reads your messages, passwords, or webpage content."),
+            l("Ixtiyoriy veb-himoya oflayn AI modeli va Quad9 DNS orqali zararli saytlarni bloklaydi.",
+                "Ихтиёрий веб-ҳимоя офлайн AI модели ва Quad9 DNS орқали зарарли сайтларни блоклайди.",
+                "Дополнительная веб-защита блокирует опасные сайты с помощью офлайн AI и Quad9 DNS.",
+                "Optional web protection blocks harmful websites using offline AI and Quad9 DNS.")
         )
         facts.forEach { fact ->
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.TOP }
@@ -202,12 +198,11 @@ internal fun MainActivity.thirdPartyNoticesPage(c: LinearLayout, beforeConsent: 
 }
 
 internal fun MainActivity.setup(c: LinearLayout) {
-    // 0.8.1: all four permission cards count toward progress.
     val batteryExempt = runCatching {
         getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
     }.getOrDefault(false)
-    val permissionTotal = 4
-    val granted = listOf(grantAccess(), notificationsGranted(), storageGranted(), batteryExempt).count { it }
+    val permissionTotal = 3
+    val granted = listOf(grantAccess(), notificationsGranted(), batteryExempt).count { it }
     gap(c, 10)
     val logo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     logo.addView(UiKit.iconBox(this, "shield", p.blue, p.tint, 42))
@@ -254,21 +249,21 @@ internal fun MainActivity.setup(c: LinearLayout) {
             button(block, label, primary = !allowed, action = action)
         }
     }
-    permissionCard(1, l("O‘rnatish va brauzer himoyasi", "Ўрнатиш ва браузер ҳимояси", "Защита установки и браузера", "Install & browser guard"),
-        l("Ixtiyoriy (sezgir Accessibility ruxsati): xavfli APK o‘rnatish oynalarini yopadi va brauzer manzil satridagi asosiy domenni fishingga tekshiradi. Android bu ruxsat haqida tizim ogohlantirishini ko‘rsatadi; xabarlar, parollar va sahifa mazmuni o‘qilmaydi.",
-            "Ихтиёрий (сезгир Accessibility рухсати): хавфли APK ўрнатиш ойналарини ёпади ва браузер манзил сатридаги асосий доменни фишингга текширади. Android тизим огоҳлантиришини кўрсатади; хабарлар, пароллар ва саҳифа мазмуни ўқилмайди.",
-            "Необязательно (чувствительное разрешение Accessibility): закрывает рискованные окна установки APK и проверяет основной домен в адресной строке браузера на фишинг. Android покажет системное предупреждение; переписки, пароли и содержимое страниц не читаются.",
-            "Optional (sensitive Accessibility permission): dismisses risky APK install screens and checks main domains in supported browser address bars for phishing. Android will show a system warning; messages, passwords, and webpage content are never read."),
+    permissionCard(1, l("Brauzer fishing himoyasi", "Браузер фишинг ҳимояси", "Защита браузера от фишинга", "Browser phishing guard"),
+        l("Ixtiyoriy (sezgir Accessibility ruxsati): qo‘llab-quvvatlanadigan brauzer manzil satridagi asosiy domenni fishingga tekshirib ogohlantiradi. Android bu ruxsat haqida tizim ogohlantirishini ko‘rsatadi; xabarlar, parollar va sahifa mazmuni o‘qilmaydi.",
+            "Ихтиёрий (сезгир Accessibility рухсати): қўллаб-қувватланадиган браузер манзил сатридаги асосий доменни фишингга текшириб огоҳлантиради. Android тизим огоҳлантиришини кўрсатади; хабарлар, пароллар ва саҳифа мазмуни ўқилмайди.",
+            "Необязательно (чувствительное разрешение Accessibility): проверяет только основной домен в адресной строке поддерживаемых браузеров и предупреждает о фишинге. Android покажет системное предупреждение; переписки, пароли и содержимое страниц не читаются.",
+            "Optional (sensitive Accessibility permission): checks only the main domain in supported browser address bars and warns about phishing sites. Android will show a system warning; messages, passwords, and webpage content are never read."),
         grantAccess(), optional = true, label = if (grantAccess()) l("Sozlamalarni ochish", "Созламалар", "Открыть настройки", "Open settings")
             else l("Maxsus imkoniyatlarni yoqish", "Махсус имкониятларни ёқиш", "Включить спец. возможности", "Enable accessibility")) {
         if (grantAccess()) settings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
         else confirmAccessibilityDisclosure()
     }
     permissionCard(2, l("Bildirishnomalar", "Билдиришномалар", "Уведомления", "Notifications"),
-        l("Nima uchun kerak: xavfli ilova topilganda yoki tekshiruv tugaganda darhol xabar beradi.",
-            "Нима учун керак: хавфли илова топилганда дарҳол хабар беради.",
-            "Зачем нужно: чтобы сразу сообщать о найденных угрозах и завершённых проверках.",
-            "Why it is needed: alerts you immediately when a threat is detected or a scan finishes."),
+        l("Nima uchun kerak: veb-himoya holati, fishing bloklari va Private DNS haqida darhol xabar beradi.",
+            "Нима учун керак: веб-ҳимоя ҳолати, фишинг блоклари ва Private DNS ҳақида дарҳол хабар беради.",
+            "Зачем нужно: сообщает о состоянии веб-защиты, блокировке фишинга и конфликтах Private DNS.",
+            "Why it is needed: alerts you about website protection status, phishing blocks, and network/Private DNS issues."),
         notificationsGranted(), label = if (notificationsGranted()) l("Ruxsat berilgan", "Рухсат берилган", "Разрешено", "Allowed")
             else l("Ruxsat berish", "Рухсат бериш", "Разрешить", "Grant permission")) {
         if (notificationsGranted()) runCatching {
@@ -277,22 +272,11 @@ internal fun MainActivity.setup(c: LinearLayout) {
         }
         else requestNotifications()
     }
-    permissionCard(3, l("Fayllar", "Файллар", "Файлы", "Files"),
-        l("Nima uchun kerak: o‘rnatilgan ilovalar bu ruxsatsiz tekshiriladi; yuklab olingan APK fayllarni tekshirish uchun esa xotiraga kirish kerak.",
-            "Нима учун керак: ўрнатилган иловалар бу рухсатсиз текширилади; сақланган APK файллар учун хотира рухсати керак.",
-            "Зачем нужно: установленные приложения проверяются без этого доступа; разрешение нужно только для проверки скачанных APK-файлов.",
-            "Why it is needed: installed apps need no file permission; file access is only needed to scan downloaded APK files in storage."),
-        storageGranted(), optional = true, label = if (storageGranted())
-            l("Fayllarga kirish berilgan", "Файлларга рухсат берилган", "Доступ разрешён", "File access granted")
-            else l("Fayllarga ruxsat berish", "Файлларга рухсат бериш", "Разрешить доступ к файлам", "Allow file access")) {
-        if (Build.VERSION.SDK_INT >= 30) fileAccessSettings()
-        else if (!storageGranted()) requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), 711)
-    }
-    permissionCard(4, l("Batareya cheklovlari", "Батарея чекловлари", "Ограничения батареи", "Battery restrictions"),
-        l("Nima uchun kerak: Android QALQON’ning avtomatik tekshiruvlari va veb-himoyasini fonda to‘xtatib qo‘ymasligi uchun.",
-            "Нима учун керак: Android QALQON’нинг фон текширувлари ва веб-ҳимоясини тўхтатиб қўймаслиги учун.",
-            "Зачем нужно: чтобы система не останавливала фоновые проверки и веб-защиту.",
-            "Why it is needed: prevents Android from pausing scheduled background scans and website protection."),
+    permissionCard(3, l("Batareya cheklovlari", "Батарея чекловлари", "Ограничения батареи", "Battery restrictions"),
+        l("Nima uchun kerak: Android QALQON veb-himoyasi va ro‘yxat yangilanishlarini fonda to‘xtatib qo‘ymasligi uchun.",
+            "Нима учун керак: Android QALQON веб-ҳимояси ва рўйхат янгиланишларини фонда тўхтатиб қўймаслиги учун.",
+            "Зачем нужно: чтобы система не останавливала веб-защиту и обновление списков.",
+            "Why it is needed: prevents Android from stopping website protection and allowlist updates."),
         batteryExempt,
         optional = true, label = l("Batareya sozlamalari", "Батарея созламалари", "Настройки батареи", "Battery settings")) {
         val settingsIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)

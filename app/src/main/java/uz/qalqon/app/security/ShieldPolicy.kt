@@ -1,44 +1,40 @@
 package uz.qalqon.app.security
 
-/** Pure shield state policy, separately unit-testable without the Android runtime. */
+/** Pure phishing-protection shield state policy, unit-testable without the Android runtime. */
 object ShieldPolicy {
-    enum class Level { BLUE, ORANGE, RED, GRAY }
+    enum class Level { BLUE, ORANGE, GRAY }
 
-    fun risk(verdict: Verdict, fromGooglePlay: Boolean): Int = when {
-        verdict == Verdict.MALICIOUS -> 2
-        verdict == Verdict.CLEAN -> 0
-        // For official-store installs only an exact malicious-hash match elevates risk.
-        fromGooglePlay -> 0
-        verdict == Verdict.SUSPICIOUS || !fromGooglePlay -> 1
-        else -> 0
+    enum class Reason {
+        PAUSED,
+        PRIVATE_DNS_CONFLICT,
+        VPN_OFF,
+        VPN_WAITING,
+        AI_UNAVAILABLE,
+        PROTECTED
     }
 
     /**
-     * Deterministic 4-state shield priority:
-     * 1. RED    — active dangerous threat (known malware or high-risk finding); never hidden even if guard is off.
-     * 2. GRAY   — real-time guard is disabled, paused, missing permission, or disconnected (and no RED threat).
-     * 3. ORANGE — guard is active, no RED threat, but suspicious/unverified findings exist, a scan has not
-     *             completed yet, or the offline threat database was updated and needs a rescan.
-     * 4. BLUE   — guard is active, scan completed on the current database, and zero active findings remain.
+     * Deterministic 3-state phishing shield priority:
+     * 1. GRAY   — protection is temporarily paused.
+     * 2. ORANGE — Android Strict Private DNS conflicts with local DNS VPN.
+     * 3. ORANGE — web protection is running with AI enabled, but the offline AI model is unavailable.
+     * 4. BLUE   — web protection VPN is actively protecting browsers and messengers.
+     * 5. ORANGE — web protection is enabled and starting / waiting for network connectivity.
+     * 6. GRAY   — web protection is turned off.
      */
-    fun level(guardActive: Boolean, severity: Int, completeScan: Boolean,
-              currentDatabase: Boolean): Level = when {
-        severity >= 2 -> Level.RED
-        !guardActive -> Level.GRAY
-        severity > 0 -> Level.ORANGE
-        !completeScan || !currentDatabase -> Level.ORANGE
-        else -> Level.BLUE
+    fun evaluate(
+        paused: Boolean,
+        privateDnsConflict: Boolean,
+        vpnRunning: Boolean,
+        vpnWaiting: Boolean,
+        aiEnabled: Boolean,
+        aiUnavailable: Boolean
+    ): Pair<Level, Reason> = when {
+        paused -> Level.GRAY to Reason.PAUSED
+        privateDnsConflict -> Level.ORANGE to Reason.PRIVATE_DNS_CONFLICT
+        vpnRunning && aiEnabled && aiUnavailable -> Level.ORANGE to Reason.AI_UNAVAILABLE
+        vpnRunning -> Level.BLUE to Reason.PROTECTED
+        vpnWaiting -> Level.ORANGE to Reason.VPN_WAITING
+        else -> Level.GRAY to Reason.VPN_OFF
     }
-
-    fun dashboardLevel(status: Level, dangerous: Int, attention: Int): Level = when {
-        dangerous > 0 || status == Level.RED -> Level.RED
-        status == Level.GRAY -> Level.GRAY
-        attention > 0 -> Level.ORANGE
-        else -> status
-    }
-
-    /** After an app or APK file is removed, severity is recomputed from the remaining
-     *  findings. It can only stay the same or go DOWN: a removal never raises an alert. */
-    fun afterRemoval(current: Int, remainingRisks: Iterable<Int>): Int =
-        minOf(current, remainingRisks.maxOrNull() ?: 0).coerceAtLeast(0)
 }
