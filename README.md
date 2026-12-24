@@ -1,4 +1,4 @@
-# QALQON (`uz.qalqon.security`, v1.0.8be Beta-Experimental)
+# QALQON (`uz.qalqon.security`, v1.1b Beta)
 
 > **Public Beta — Source-Code-Only Transparency Release (Not Buildable Out of the Box)**
 >
